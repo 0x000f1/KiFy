@@ -1,0 +1,9 @@
+part: SMBJ26A
+match_regex: "SMBJ26A"
+category: tvs_diode
+v_rwm: 26.0
+v_clamp_max: 42.1
+power_dissipation_w: 0.0
+pins:
+  cathode: ["A1", "K", "1"]
+  anode: ["A2", "A", "2"]

@@ -1,0 +1,12 @@
+part: TPS54360B
+match_regex: "TPS54360"
+category: buck_regulator
+v_in_max: 60.0
+v_ref: 0.8
+power_dissipation_w: 0.65
+decoupling_max_mm: 6.0
+pins:
+  vin: ["VIN", "2"]
+  fb: ["FB", "5"]
+  sw: ["SW", "8"]
+  gnd: ["GND", "GNDPAD", "7", "9"]

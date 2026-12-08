@@ -1,0 +1,402 @@
+from pathlib import Path
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QSlider, QStatusBar, QTableWidget, QTableWidgetItem,
+    QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
+)
+
+from ..config import KifyConfig
+from ..datasheet_db import DatasheetDB
+from ..engine import VerificationEngine, export_report_csv, export_report_markdown
+from ..kicad_parser import parse_kicad_pcb
+from ..models import BoardModel, CheckResult, Component, load_project_db, save_project_db
+from ..physics import run_physics_simulation, scaled_comp_power
+from .board_2d import Board2DWidget
+from .board_3d import Board3DWidget
+from .dialogs import ComponentInspectorDialog, SettingsDialog
+from .plots_tab import SimulationAndProofsTab
+from .theme import get_stylesheet
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, datasheets_dir: Path, config_path: Path):
+        super().__init__()
+        self.config_path = config_path
+        self.cfg = KifyConfig.load(config_path)
+        self.db = DatasheetDB(datasheets_dir)
+        self.board: BoardModel | None = None
+        self.results: list[CheckResult] = []
+        self.layer_checks: dict[str, QCheckBox] = {}
+
+        self.setWindowTitle("KiFy v0.3 — KiCad Multi-Layer Verifier, Impedance & Thermal Studio")
+        self.resize(1500, 880)
+        self._build_ui()
+        self.setStyleSheet(get_stylesheet(self.cfg.theme))
+
+    def _build_ui(self):
+        # --- Menu Bar ---
+        mb = self.menuBar()
+        m_file = mb.addMenu("&File")
+        a_open = QAction("Open .kicad_pcb...", self); a_open.setShortcut("Ctrl+O"); a_open.triggered.connect(self.load_pcb)
+        a_save = QAction("Save Sidecar KiFy.json", self); a_save.setShortcut("Ctrl+S"); a_save.triggered.connect(self.save_sidecar)
+        a_cfg = QAction("Settings...", self); a_cfg.setShortcut("Ctrl+,"); a_cfg.triggered.connect(self.open_settings)
+        m_file.addActions([a_open, a_save, a_cfg])
+
+        m_exp = mb.addMenu("&Export")
+        for label, fn in (
+            ("Export Report + Proofs (Markdown .md)", self.export_md),
+            ("Export Report (CSV)", self.export_csv),
+            ("Export 2D PCB View (PNG)", lambda: self._export_widget_png(self.board_2d, "kify_2d.png")),
+            ("Export 3D View (PNG)", lambda: self._export_widget_png(self.board_3d, "kify_3d.png")),
+            ("Export Thermal Plot (PNG)", lambda: self._export_widget_png(self.sim_tab.canvas, "kify_thermal_plot.png")),
+        ):
+            act = QAction(label, self); act.triggered.connect(fn); m_exp.addAction(act)
+
+        # --- Top Toolbar ---
+        tb = QToolBar("Main")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+
+        b_open = QPushButton("Open PCB"); b_open.setObjectName("primary"); b_open.clicked.connect(self.load_pcb)
+        b_run = QPushButton("Run Sim & Checks"); b_run.clicked.connect(self.run_all)
+        b_save = QPushButton("Save KiFy.json"); b_save.clicked.connect(self.save_sidecar)
+        b_fit = QPushButton("Fit View"); b_fit.clicked.connect(lambda: self.board_2d.fit_board())
+        for w in (b_open, b_run, b_save, b_fit):
+            tb.addWidget(w)
+
+        tb.addSeparator()
+        tb.addWidget(QLabel(" 2D: "))
+        self.mode_2d_cb = QComboBox()
+        self.mode_2d_cb.addItems(["Standard KiCad", "Impedance (Z₀ Ω)", "Current Density", "Thermal Heatmap", "Animated Current Flow", "Verification Status"])
+        self.mode_2d_cb.currentTextChanged.connect(lambda t: (setattr(self.board_2d, "view_mode", t), self.board_2d.update()))
+        tb.addWidget(self.mode_2d_cb)
+
+        tb.addWidget(QLabel("  Grid: "))
+        self.grid_cb = QComboBox()
+        self.grid_cb.addItems(["0.5 mm", "1.0 mm", "2.54 mm", "5.0 mm"])
+        self.grid_cb.setCurrentText(f"{self.cfg.grid_mm} mm")
+        self.grid_cb.currentTextChanged.connect(self._on_grid_changed)
+        tb.addWidget(self.grid_cb)
+
+        tb.addWidget(QLabel("  3D: "))
+        self.mode_3d_cb = QComboBox()
+        self.mode_3d_cb.addItems(["3D Standard", "3D Thermal", "3D Impedance", "3D Current Flow"])
+        self.mode_3d_cb.currentTextChanged.connect(lambda t: (setattr(self.board_3d, "render_mode", t), self.board_3d.update()))
+        tb.addWidget(self.mode_3d_cb)
+
+        tb.addSeparator()
+        b_cfg = QPushButton("Settings"); b_cfg.clicked.connect(self.open_settings); tb.addWidget(b_cfg)
+        self.lbl_summary = QLabel("No board loaded")
+        self.lbl_summary.setStyleSheet("padding: 4px 10px; font-weight: bold;")
+        tb.addWidget(self.lbl_summary)
+
+        # --- Central Tabs ---
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+
+        self.board_2d = Board2DWidget(self.cfg)
+        self.board_2d.cursorMoved.connect(lambda x, y, info: self.status.showMessage(f"X: {x:7.2f} mm   Y: {y:7.2f} mm   |   {info}"))
+        self.board_2d.componentInspected.connect(self._update_inspector)
+        self.tabs.addTab(self.board_2d, "1. 2D Multi-Layer PCB")
+
+        w_3d = QWidget()
+        v_3d = QVBoxLayout(w_3d); v_3d.setContentsMargins(0, 0, 0, 0)
+        bar_3d = QHBoxLayout(); bar_3d.setContentsMargins(8, 6, 8, 4)
+        for pr in ("Top", "Front / Side", "Bottom", "Isometric 3D", "Exploded Stackup"):
+            b = QPushButton(pr); b.clicked.connect(lambda _=False, p=pr: self._apply_3d_preset(p)); bar_3d.addWidget(b)
+        bar_3d.addWidget(QLabel("  Explode:"))
+        self.explode_sl = QSlider(Qt.Horizontal); self.explode_sl.setRange(0, 220); self.explode_sl.setFixedWidth(160)
+        self.explode_sl.valueChanged.connect(lambda v: (setattr(self.board_3d, "explode_mm", v / 10.0), self.board_3d.update()))
+        bar_3d.addWidget(self.explode_sl); bar_3d.addStretch()
+        v_3d.addLayout(bar_3d)
+        self.board_3d = Board3DWidget(self.cfg)
+        self.board_3d.componentInspected.connect(self._update_inspector)
+        v_3d.addWidget(self.board_3d, 1)
+        self.tabs.addTab(w_3d, "2. 3D & Exploded Stackup")
+
+        self.sim_tab = SimulationAndProofsTab(self.cfg)
+        self.sim_tab.simulationChanged.connect(self.run_all)
+        self.sim_tab.exportPlotRequested.connect(lambda: self._export_widget_png(self.sim_tab.canvas, "kify_thermal_plot.png"))
+        self.tabs.addTab(self.sim_tab, "3. Simulation, Plots & Proofs")
+
+        w_comp = QWidget()
+        v_comp = QVBoxLayout(w_comp)
+        self.comp_filter = QLineEdit()
+        self.comp_filter.setPlaceholderText("Filter Ref, Value, Category, Net... (Double-click to edit overrides & Pin Roles)")
+        self.comp_filter.textChanged.connect(self._populate_components)
+        v_comp.addWidget(self.comp_filter)
+        self.comp_table = QTableWidget(0, 9)
+        self.comp_table.setAlternatingRowColors(True)
+        self.comp_table.setHorizontalHeaderLabels(["Vis", "Ref", "Value", "Category", "Vmax", "P_sim (W)", "T_sim (°C)", "Layer", "Pins"])
+        self.comp_table.cellDoubleClicked.connect(self._open_comp_inspector)
+        v_comp.addWidget(self.comp_table)
+        self.tabs.addTab(w_comp, "4. Components & Pins")
+
+        self.res_table = QTableWidget(0, 6)
+        self.res_table.setAlternatingRowColors(True)
+        self.res_table.setHorizontalHeaderLabels(["Status", "Rule", "Target", "Check", "Measured", "Expected / Details"])
+        self.tabs.addTab(self.res_table, "5. Verification Report")
+
+        # --- Right Dock 1: Authentic KiCad Appearance Panel ---
+        dock_app = QDockWidget("Appearance (KiCad)", self)
+        app_tabs = QTabWidget()
+
+        t_lay = QWidget(); vl = QVBoxLayout(t_lay)
+        prow = QHBoxLayout()
+        for nm, md in (("All", "all"), ("Top", "top"), ("Bot", "bot")):
+            b = QPushButton(nm); b.clicked.connect(lambda _=False, m=md: self._set_layer_preset(m)); prow.addWidget(b)
+        vl.addLayout(prow)
+        self.chk_flip = QCheckBox("Flip Board (Bottom View)")
+        self.chk_flip.toggled.connect(lambda s: (setattr(self.board_2d, "flip_bottom", s), self.board_2d.update()))
+        vl.addWidget(self.chk_flip)
+        vl.addWidget(QLabel("<b>Copper Layers:</b>"))
+        self.layer_box = QVBoxLayout(); vl.addLayout(self.layer_box)
+        vl.addWidget(QLabel("<b>Board Layers:</b>"))
+        for lbl, attr in (("3D Bodies", "show_3d_bodies"), ("Filled Zones", "show_zones"), ("Pads", "show_pads"), ("Vias", "show_vias"), ("Silkscreen", "show_silkscreen"), ("Ref Labels", "show_labels"), ("CAD Grid", "show_grid")):
+            chk = QCheckBox(lbl); chk.setChecked(getattr(self.cfg, attr))
+            chk.toggled.connect(lambda st, a=attr: (setattr(self.cfg, a, st), self.board_2d.update(), self.board_3d.update()))
+            vl.addWidget(chk)
+        vl.addStretch()
+        app_tabs.addTab(t_lay, "Layers")
+
+        t_obj = QWidget(); vo = QVBoxLayout(t_obj)
+        vo.addWidget(QLabel("Zone Fill Opacity:"))
+        sl_zo = QSlider(Qt.Horizontal); sl_zo.setRange(5, 95); sl_zo.setValue(int(self.cfg.zone_opacity * 100))
+        sl_zo.valueChanged.connect(lambda v: (setattr(self.cfg, "zone_opacity", v / 100.0), self.board_2d.update()))
+        vo.addWidget(sl_zo)
+        vo.addWidget(QLabel("<b>Show / Hide Components:</b>"))
+        self.obj_list = QListWidget()
+        self.obj_list.itemChanged.connect(self._on_obj_visibility_changed)
+        vo.addWidget(self.obj_list)
+        app_tabs.addTab(t_obj, "Objects")
+
+        t_net = QWidget(); vn = QVBoxLayout(t_net)
+        self.net_search = QLineEdit(); self.net_search.setPlaceholderText("Filter nets...")
+        self.net_search.textChanged.connect(self._populate_nets)
+        vn.addWidget(self.net_search)
+        self.net_list = QListWidget()
+        self.net_list.itemClicked.connect(lambda it: (setattr(self.board_2d, "highlighted_net", None if it.text() == "(None)" else it.text()), self.board_2d.update()))
+        vn.addWidget(self.net_list)
+        app_tabs.addTab(t_net, "Nets")
+
+        dock_app.setWidget(app_tabs)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock_app)
+
+        # --- Right Dock 2: Live Component Inspector ---
+        dock_insp = QDockWidget("Component Inspector", self)
+        self.insp_text = QTextEdit()
+        self.insp_text.setReadOnly(True)
+        self.insp_text.setMaximumHeight(240)
+        self.insp_text.setStyleSheet("font-family: Monospace; font-size: 11px;")
+        self.insp_text.setPlainText("Hover or click any component in 2D / 3D to inspect temperature, power, ratings & full pinout.")
+        dock_insp.setWidget(self.insp_text)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock_insp)
+
+        self.status = QStatusBar(); self.setStatusBar(self.status)
+        self.status.showMessage("Ready — Scroll=Zoom, Middle/Right Drag=Pan, Left Click=Inspect")
+
+    def _on_grid_changed(self, text: str):
+        try:
+            self.cfg.grid_mm = float(text.split()[0])
+            self.board_2d.update()
+        except ValueError:
+            pass
+
+    def _update_inspector(self, comp: Component | None):
+        if not comp or not self.board:
+            return
+        t_c = self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
+        p_w = scaled_comp_power(comp, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
+        pins = "\n".join(f"  Pin {p.number:>2s} ({p.name or '-'}) [{p.role}] -> {p.net or 'NC'}" for p in comp.pins[:16])
+        more = f"\n  ... +{len(comp.pins)-16} more pins" if len(comp.pins) > 16 else ""
+        self.insp_text.setPlainText(
+            f"{comp.ref}  —  {comp.value}\n"
+            f"Category : {comp.category}  |  Layer: {comp.layer}\n"
+            f"Sim Temp : {t_c:.1f} °C  |  Power: {p_w:.3f} W\n"
+            f"V_rating : {comp.voltage_rating_v or '-'} V  |  Size: {comp.bbox_w:.1f}×{comp.bbox_h:.1f} mm\n"
+            f"Footprint: {comp.footprint}\n"
+            f"Pins ({len(comp.pins)}):\n{pins}{more}"
+        )
+
+    def _rebuild_layer_panel(self):
+        while self.layer_box.count():
+            it = self.layer_box.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        self.layer_checks.clear()
+        if not self.board:
+            return
+        for lname in self.board.copper_layers:
+            th_um = self.board.copper_thickness_mm.get(lname, 0.035) * 1000
+            chk = QCheckBox(f"■ {lname}  ({th_um:.0f} µm)")
+            chk.setChecked(True)
+            chk.setStyleSheet(f"QCheckBox {{ color: {self.cfg.layer_colors.get(lname, '#e6edf3')}; font-weight: bold; }}")
+            chk.toggled.connect(self._sync_layers)
+            self.layer_box.addWidget(chk)
+            self.layer_checks[lname] = chk
+        self._sync_layers()
+
+    def _sync_layers(self):
+        vis = {n for n, c in self.layer_checks.items() if c.isChecked()}
+        self.board_2d.visible_layers = vis
+        self.board_3d.visible_layers = vis
+        self.board_2d.update(); self.board_3d.update()
+
+    def _set_layer_preset(self, mode: str):
+        for n, c in self.layer_checks.items():
+            c.setChecked(True if mode == "all" else (n == "F.Cu" if mode == "top" else n == "B.Cu"))
+        self.chk_flip.setChecked(mode == "bot")
+
+    def _apply_3d_preset(self, preset: str):
+        self.board_3d.set_preset(preset)
+        self.explode_sl.blockSignals(True); self.explode_sl.setValue(int(self.board_3d.explode_mm * 10)); self.explode_sl.blockSignals(False)
+
+    def _populate_objects(self):
+        self.obj_list.blockSignals(True)
+        self.obj_list.clear()
+        if self.board:
+            for ref in sorted(self.board.components):
+                c = self.board.components[ref]
+                it = QListWidgetItem(f"{ref} ({c.value[:18]})")
+                it.setData(Qt.UserRole, ref)
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked if c.visible else Qt.Unchecked)
+                self.obj_list.addItem(it)
+        self.obj_list.blockSignals(False)
+
+    def _on_obj_visibility_changed(self, item: QListWidgetItem):
+        if not self.board:
+            return
+        ref = item.data(Qt.UserRole)
+        if ref in self.board.components:
+            self.board.components[ref].visible = (item.checkState() == Qt.Checked)
+            self.board_2d.update(); self.board_3d.update()
+
+    def _populate_nets(self):
+        self.net_list.clear(); self.net_list.addItem("(None)")
+        if not self.board:
+            return
+        q = self.net_search.text().strip().lower()
+        nets = sorted({tr.net for tr in self.board.tracks if tr.net} | set(self.board.rail_voltages.keys()))
+        for n in nets:
+            if not q or q in n.lower():
+                self.net_list.addItem(n)
+
+    def load_pcb(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open KiCad PCB", "", "KiCad PCB (*.kicad_pcb)")
+        if not path:
+            return
+        try:
+            self.board = parse_kicad_pcb(Path(path), self.db, self.cfg)
+            loaded_db = load_project_db(self.board, self.cfg)
+            self._rebuild_layer_panel()
+            self._populate_objects()
+            self._populate_nets()
+            self.run_all()
+            self.board_2d.set_data(self.board, self.results)
+            self.board_3d.set_board(self.board)
+            tag = " [Loaded KiFy.json]" if loaded_db else ""
+            self.setWindowTitle(f"KiFy v0.3 — {self.board.title or Path(path).name}{tag}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Parse Error", str(exc))
+
+    def save_sidecar(self):
+        if not self.board:
+            return
+        p = save_project_db(self.board, self.cfg, self.results)
+        self.status.showMessage(f"Saved local project database: {p}", 5000)
+
+    def run_all(self):
+        if not self.board:
+            return
+        run_physics_simulation(self.board, self.cfg)
+        self.results = VerificationEngine(self.board, self.db, self.cfg).run_all()
+        self._populate_components()
+        self._populate_results()
+        self.board_2d.results = self.results
+        self.board_2d.refresh_overlays()
+        self.board_3d.update()
+        self.sim_tab.refresh(self.board)
+
+        n_p = sum(1 for r in self.results if r.severity == "PASS")
+        n_w = sum(1 for r in self.results if r.severity == "WARN")
+        n_f = sum(1 for r in self.results if r.severity == "FAIL")
+        tm = self.board.thermal.max_temp_c if self.board.thermal else 0.0
+        self.lbl_summary.setText(f"PASS: {n_p} | WARN: {n_w} | FAIL: {n_f} | Tmax: {tm:.1f}°C")
+        bg = "#196c2e" if n_f == 0 and n_w == 0 else ("#9e6a03" if n_f == 0 else "#b62324")
+        self.lbl_summary.setStyleSheet(f"background: {bg}; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;")
+
+    def _populate_components(self):
+        if not self.board:
+            return
+        q = self.comp_filter.text().strip().lower()
+        comps = sorted(self.board.components.values(), key=lambda c: c.ref)
+        if q:
+            comps = [c for c in comps if q in c.ref.lower() or q in c.value.lower() or q in c.category.lower() or any(q in p.net.lower() for p in c.pins)]
+        self.comp_table.setRowCount(len(comps))
+        for row, c in enumerate(comps):
+            tc = self.board.thermal.comp_temps.get(c.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
+            pw = scaled_comp_power(c, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
+            pins_str = ", ".join(f"{p.number}:{p.role}->{p.net}" for p in c.pins[:5])
+            vals = ["✓" if c.visible else "✗", c.ref, c.value, c.category, "-" if c.voltage_rating_v is None else f"{c.voltage_rating_v:.0f}V", f"{pw:.2f}", f"{tc:.1f}", c.layer, pins_str]
+            for col, text in enumerate(vals):
+                it = QTableWidgetItem(text); it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                self.comp_table.setItem(row, col, it)
+        self.comp_table.resizeColumnsToContents()
+
+    def _open_comp_inspector(self, row: int, _col: int):
+        if not self.board:
+            return
+        ref = self.comp_table.item(row, 1).text()
+        comp = self.board.components.get(ref)
+        if comp:
+            dlg = ComponentInspectorDialog(comp, self)
+            if dlg.exec():
+                dlg.apply()
+                self.run_all()
+                self.save_sidecar()
+
+    def _populate_results(self):
+        self.res_table.setRowCount(len(self.results))
+        colors = {"PASS": QColor("#123d23"), "WARN": QColor("#4d3800"), "FAIL": QColor("#4c1518")}
+        for row, r in enumerate(self.results):
+            for col, text in enumerate([r.severity, r.rule_id, r.target, r.title, r.measured, f"{r.expected} — {r.details}"]):
+                it = QTableWidgetItem(text); it.setBackground(colors.get(r.severity, QColor("#161b22")))
+                it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                self.res_table.setItem(row, col, it)
+        self.res_table.resizeColumnsToContents()
+
+    def open_settings(self):
+        dlg = SettingsDialog(self.cfg, self.board, self)
+        if dlg.exec():
+            dlg.apply()
+            self.cfg.save(self.config_path)
+            self.setStyleSheet(get_stylesheet(self.cfg.theme))
+            self.run_all()
+            if self.board:
+                self.save_sidecar()
+
+    def export_md(self):
+        if not self.board:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Report + Proofs", "KiFy_report.md", "Markdown (*.md)")
+        if path:
+            export_report_markdown(Path(path), self.board, self.cfg, self.results)
+            self.status.showMessage(f"Exported Markdown report: {path}", 5000)
+
+    def export_csv(self):
+        if not self.board:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", "KiFy_report.csv", "CSV (*.csv)")
+        if path:
+            export_report_csv(Path(path), self.results)
+            self.status.showMessage(f"Exported CSV report: {path}", 5000)
+
+    def _export_widget_png(self, widget: QWidget, default_name: str):
+        path, _ = QFileDialog.getSaveFileName(self, "Export PNG", default_name, "PNG Image (*.png)")
+        if path:
+            widget.grab().save(path, "PNG")
+            self.status.showMessage(f"Exported PNG: {path}", 5000)

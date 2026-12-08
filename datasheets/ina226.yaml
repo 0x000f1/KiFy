@@ -1,0 +1,13 @@
+part: INA226
+match_regex: "INA226"
+category: sensor_ic
+v_supply_max: 5.5
+v_bus_abs_max: 40.0
+power_dissipation_w: 0.01
+decoupling_max_mm: 5.0
+pins:
+  vcc: ["VS", "6"]
+  vbus: ["Vbus", "VBUS", "8"]
+  gnd: ["GND", "7"]
+  sda: ["SDA", "4"]
+  scl: ["SCL", "5"]

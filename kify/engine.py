@@ -1,0 +1,183 @@
+import csv
+import math
+from pathlib import Path
+from typing import Dict, List
+
+from .config import KifyConfig
+from .datasheet_db import DatasheetDB
+from .models import BoardModel, CheckResult, Component
+from .physics import safe_eval_formula
+
+
+class VerificationEngine:
+    def __init__(self, board: BoardModel, db: DatasheetDB, cfg: KifyConfig):
+        self.board, self.db, self.cfg = board, db, cfg
+
+    def run_all(self) -> List[CheckResult]:
+        res: List[CheckResult] = []
+        res.extend(self.check_feedback_dividers())
+        res.extend(self.check_capacitor_derating())
+        res.extend(self.check_tvs_vs_abs_max())
+        res.extend(self.check_decoupling_distance())
+        res.extend(self.check_i2c_pullups())
+        res.extend(self.check_trace_ampacity())
+        res.extend(self.check_thermal_hotspots())
+        return res
+
+    def _on_net(self, net: str) -> List[Component]:
+        return [c for c in self.board.components.values() if any(p.net == net for p in c.pins)]
+
+    def check_feedback_dividers(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        for comp in self.board.components.values():
+            if comp.category != "buck_regulator":
+                continue
+            spec = self.db.specs.get(comp.datasheet_part, {}) if comp.datasheet_part else {}
+            v_ref = comp.v_ref_override or spec.get("v_ref")
+            fb_net = comp.net_for_role("fb")
+            if not v_ref or not fb_net:
+                continue
+            r_top = r_bot = out_net = None
+            for res in self._on_net(fb_net):
+                if res.category != "resistor" or res.resistance_ohm is None:
+                    continue
+                others = [p.net for p in res.pins if p.net != fb_net]
+                if not others:
+                    continue
+                if others[0] == "GND":
+                    r_bot = res
+                elif others[0] in self.board.rail_voltages:
+                    r_top, out_net = res, others[0]
+            if r_top and r_bot and out_net:
+                v_def = v_ref * (1.0 + r_top.resistance_ohm / r_bot.resistance_ohm)
+                v_calc = safe_eval_formula(self.cfg.formula_fb_vout, {"vref": v_ref, "r_top": r_top.resistance_ohm, "r_bot": r_bot.resistance_ohm}, v_def)
+                v_tgt = self.board.rail_voltages[out_net]
+                err = abs(v_calc - v_tgt) / v_tgt * 100.0
+                sev = "PASS" if err <= self.cfg.fb_tolerance_pass_pct else ("WARN" if err <= self.cfg.fb_tolerance_warn_pct else "FAIL")
+                out.append(CheckResult("PWR-FB-01", sev, comp.ref, f"Feedback divider ({comp.value} -> {out_net})",
+                    f"{v_calc:.3f} V", f"{v_tgt:.2f} V (±{self.cfg.fb_tolerance_pass_pct:.0f}%)",
+                    f"Vref={v_ref}V, Rtop={r_top.ref}({r_top.value}), Rbot={r_bot.ref}({r_bot.value}), err={err:.2f}%"))
+        return out
+
+    def check_capacitor_derating(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        for comp in self.board.components.values():
+            if comp.category != "capacitor":
+                continue
+            nets = [p.net for p in comp.pins if p.net]
+            v_rail = max((self.board.rail_voltages.get(n, 0.0) for n in nets), default=0.0)
+            if v_rail <= 0.0:
+                continue
+            if comp.voltage_rating_v is None:
+                out.append(CheckResult("CAP-DER-01", "WARN", comp.ref, "Capacitor voltage rating missing",
+                    "Unknown", f">= {v_rail * self.cfg.cap_derating_pass:.1f} V", f"On {v_rail:.1f}V rail ({', '.join(nets)})."))
+                continue
+            ratio = comp.voltage_rating_v / v_rail
+            sev = "PASS" if ratio >= self.cfg.cap_derating_pass else ("WARN" if ratio >= self.cfg.cap_derating_warn else "FAIL")
+            out.append(CheckResult("CAP-DER-01", sev, comp.ref, f"Capacitor derating on {v_rail:.1f}V rail",
+                f"{comp.voltage_rating_v:.0f} V ({ratio:.2f}x)", f">= {self.cfg.cap_derating_pass:.1f}x rail", f"{comp.value} across {', '.join(nets)}"))
+        return out
+
+    def check_tvs_vs_abs_max(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        for tvs in [c for c in self.board.components.values() if c.category == "tvs_diode"]:
+            tspec = self.db.specs.get(tvs.datasheet_part, {}) if tvs.datasheet_part else {}
+            v_clamp = tspec.get("v_clamp_max")
+            if not v_clamp:
+                continue
+            prot = {p.net for p in tvs.pins if p.net and p.net != "GND"}
+            for ic in self.board.components.values():
+                if ic.ref == tvs.ref:
+                    continue
+                ispec = self.db.specs.get(ic.datasheet_part, {}) if ic.datasheet_part else {}
+                v_abs = ic.v_abs_max_override or ispec.get("v_bus_abs_max") or ispec.get("v_in_max")
+                if v_abs and ({p.net for p in ic.pins} & (prot | {"+V_IN_MAIN"})):
+                    sev = "PASS" if v_clamp < v_abs else "WARN"
+                    out.append(CheckResult("PROT-TVS-01", sev, f"{tvs.ref} / {ic.ref}", f"TVS clamp vs. {ic.value} Abs Max",
+                        f"Vclamp={v_clamp:.1f} V", f"< {v_abs:.1f} V", f"{tvs.value} ({v_clamp}V) vs {ic.ref} abs max ({v_abs}V)."))
+        return out
+
+    def check_decoupling_distance(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        caps = [c for c in self.board.components.values() if c.category == "capacitor"]
+        for ic in self.board.components.values():
+            if ic.category not in ("buck_regulator", "sensor_ic", "mcu", "gate_driver", "watchdog", "ic"):
+                continue
+            spec = self.db.specs.get(ic.datasheet_part, {}) if ic.datasheet_part else {}
+            max_mm = spec.get("decoupling_max_mm", self.cfg.decoupling_default_max_mm)
+            for pp in [p for p in ic.pins if p.role in ("vin", "vcc", "power_in") and p.net in self.board.rail_voltages]:
+                same = [c for c in caps if any(cp.net == pp.net for cp in c.pins) and any(cp.net == "GND" for cp in c.pins)]
+                if not same:
+                    out.append(CheckResult("PCB-DEC-01", "FAIL", ic.ref, f"Missing decoupling cap on {pp.net}", "None", f"<= {max_mm:.1f} mm", "No cap to GND."))
+                    continue
+                near = min(same, key=lambda c: math.hypot(c.center_x - pp.x, c.center_y - pp.y))
+                dist = math.hypot(near.center_x - pp.x, near.center_y - pp.y)
+                sev = "PASS" if dist <= max_mm else ("WARN" if dist <= max_mm * 1.5 else "FAIL")
+                out.append(CheckResult("PCB-DEC-01", sev, f"{ic.ref} ({near.ref})", f"Decoupling distance on {pp.net}",
+                    f"{dist:.2f} mm", f"<= {max_mm:.1f} mm", f"Nearest {near.ref} ({near.value}) to {ic.ref}.{pp.number}."))
+        return out
+
+    def check_i2c_pullups(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        i2c_nets = {p.net for c in self.board.components.values() for p in c.pins if "I2C_" in p.net.upper()}
+        for net in sorted(i2c_nets):
+            pu = [r for r in self._on_net(net) if r.category == "resistor" and r.resistance_ohm is not None and any(p.net in self.board.rail_voltages for p in r.pins)]
+            if not pu:
+                out.append(CheckResult("BUS-I2C-01", "FAIL", net, f"I2C pull-up on {net}", "Missing", "1.5k..10k", "No pull-up resistor found."))
+            else:
+                r = pu[0]
+                ok = self.cfg.i2c_pullup_min_ohm <= r.resistance_ohm <= self.cfg.i2c_pullup_max_ohm
+                out.append(CheckResult("BUS-I2C-01", "PASS" if ok else "WARN", f"{net} ({r.ref})", f"I2C pull-up on {net}",
+                    f"{r.resistance_ohm/1000:.2f} kΩ", f"{self.cfg.i2c_pullup_min_ohm/1000:.1f}..{self.cfg.i2c_pullup_max_ohm/1000:.1f} kΩ", f"Pull-up {r.ref} verified."))
+        return out
+
+    def check_trace_ampacity(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        min_l: Dict[str, tuple[float, float]] = {}
+        for tr in self.board.tracks:
+            prev = min_l.get(tr.layer)
+            if prev is None or tr.max_current_a < prev[0]:
+                min_l[tr.layer] = (tr.max_current_a, tr.width_mm)
+        for layer, (i_max, w_mm) in sorted(min_l.items()):
+            th_mm = self.board.copper_thickness_mm.get(layer, 0.035)
+            out.append(CheckResult("PCB-AMP-01", "PASS" if i_max >= self.cfg.min_signal_ampacity_a else "WARN", layer,
+                f"Min track ampacity on {layer} (ΔT={self.cfg.ampacity_delta_t_c:.0f}°C)",
+                f"{i_max:.2f} A (w={w_mm:.2f}mm)", f">= {self.cfg.min_signal_ampacity_a:.2f} A",
+                f"Copper={th_mm*1000:.1f} µm, narrowest={w_mm:.3f} mm."))
+        return out
+
+    def check_thermal_hotspots(self) -> List[CheckResult]:
+        if not self.board.thermal:
+            return []
+        th = self.board.thermal
+        sev = "PASS" if th.max_temp_c < self.cfg.thermal_warn_c else ("WARN" if th.max_temp_c < self.cfg.thermal_fail_c else "FAIL")
+        hot = max(th.comp_temps, key=th.comp_temps.get) if th.comp_temps else "Board"
+        return [CheckResult("THM-01", sev, hot, f"Peak thermal hotspot ({self.cfg.substrate}, Tamb={self.cfg.ambient_temp_c:.0f}°C)",
+            f"{th.max_temp_c:.1f} °C", f"< {self.cfg.thermal_warn_c:.0f} °C",
+            f"Hottest: {hot} ({th.comp_temps.get(hot, th.max_temp_c):.1f} °C) @ Vin={self.cfg.sim_vin_v:.1f}V, Iload={self.cfg.sim_iload_a:.1f}A.")]
+
+
+def export_report_markdown(path: Path, board: BoardModel, cfg: KifyConfig, results: List[CheckResult]) -> None:
+    lines = [
+        f"# KiFy Engineering Verification Report — {board.title or Path(board.file_path).name}", "",
+        f"- **Substrate:** {cfg.substrate} (εr={cfg.effective_er():.2f}, k_th={cfg.effective_k_th():.2f} W/m·K)",
+        f"- **Operating Point:** Vin = {cfg.sim_vin_v:.1f} V | I_load = {cfg.sim_iload_a:.1f} A | T_amb = {cfg.ambient_temp_c:.1f} °C",
+        f"- **Board:** {board.outline.width:.1f} × {board.outline.height:.1f} mm | Layers: {', '.join(board.copper_layers)}", "",
+        "## Physics & Engineering Proofs",
+    ]
+    for title, formula, subst in board.proofs:
+        lines.extend([f"### {title}", f"- **Formula:** `{formula}`", f"- **Board Evaluation:** {subst}", ""])
+    lines.append("## Verification Results")
+    lines.append("| Status | Rule | Target | Check | Measured | Expected | Details |")
+    lines.append("| :---: | :--- | :--- | :--- | :--- | :--- | :--- |")
+    for r in results:
+        lines.append(f"| **{r.severity}** | {r.rule_id} | {r.target} | {r.title} | {r.measured} | {r.expected} | {r.details} |")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def export_report_csv(path: Path, results: List[CheckResult]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Status", "Rule", "Target", "Check", "Measured", "Expected", "Details"])
+        for r in results:
+            w.writerow([r.severity, r.rule_id, r.target, r.title, r.measured, r.expected, r.details])

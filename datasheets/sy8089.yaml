@@ -1,0 +1,12 @@
+part: SY8089
+match_regex: "SY8089"
+category: buck_regulator
+v_in_max: 5.5
+v_ref: 0.6
+power_dissipation_w: 0.25
+decoupling_max_mm: 5.0
+pins:
+  vin: ["VIN", "IN", "4"]
+  fb: ["FB", "5"]
+  sw: ["SW", "LX", "3"]
+  gnd: ["GND", "2"]
