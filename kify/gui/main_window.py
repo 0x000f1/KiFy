@@ -20,6 +20,7 @@ from ..netlist import (
     load_schematic_netlist,
 )
 from ..physics import run_physics_simulation, scaled_comp_power
+from ..spice import run_ngspice_simulation
 from ..signal_sim import (
     StressEvent,
     analyze_stress_failures,
@@ -214,6 +215,23 @@ class MainWindow(QMainWindow):
         self.netlist_diff_table.setAlternatingRowColors(True)
         v_netlist.addWidget(self.netlist_diff_table, 1)
         self.tabs.addTab(w_netlist, "7. Schematic Netlist")
+
+        w_spice = QWidget()
+        v_spice = QVBoxLayout(w_spice)
+        spice_controls = QHBoxLayout()
+        b_spice = QPushButton("Run KiCad Schematic / SPICE Netlist")
+        b_spice.clicked.connect(self.run_spice_simulation)
+        spice_controls.addWidget(b_spice)
+        spice_controls.addWidget(QLabel("Operating-point results and simulator diagnostics appear below."))
+        v_spice.addLayout(spice_controls)
+        v_spice.addWidget(QLabel(
+            "Requires ngspice; schematic symbols need valid SPICE models. Only run trusted local files."
+        ))
+        self.spice_output = QTextEdit()
+        self.spice_output.setReadOnly(True)
+        self.spice_output.setPlaceholderText("Choose a KiCad schematic or SPICE netlist to run an operating-point simulation.")
+        v_spice.addWidget(self.spice_output, 1)
+        self.tabs.addTab(w_spice, "8. ngspice")
 
         # --- Right Dock 1: Authentic KiCad Appearance Panel ---
         dock_app = QDockWidget("Appearance (KiCad)", self)
@@ -509,6 +527,44 @@ class MainWindow(QMainWindow):
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 self.netlist_diff_table.setItem(row, col, item)
         self.netlist_diff_table.resizeColumnsToContents()
+
+    def run_spice_simulation(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Run ngspice",
+            "",
+            "KiCad schematic / SPICE (*.kicad_sch *.cir *.sp *.spice)",
+        )
+        if not path:
+            return
+        confirmation = QMessageBox.question(
+            self,
+            "Run trusted SPICE input?",
+            "SPICE files may contain executable control commands. Continue only with a file you trust.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if confirmation != QMessageBox.Yes:
+            return
+        try:
+            result = run_ngspice_simulation(Path(path))
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.spice_output.setPlainText(str(exc))
+            QMessageBox.critical(self, "SPICE Simulation Failed", str(exc))
+            return
+        values = [
+            f"Input: {result.source}",
+            f"Simulator: {result.simulator}",
+            "",
+            "Parsed node voltages:",
+            *(f"  {name}: {voltage:.6g} V" for name, voltage in sorted(result.node_voltages_v.items())),
+            "Parsed device currents:",
+            *(f"  {name}: {current:.6g} A" for name, current in sorted(result.device_currents_a.items())),
+            "",
+            "ngspice output:",
+            result.output,
+        ]
+        self.spice_output.setPlainText("\n".join(values))
 
     def load_pcb(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open KiCad PCB", "", "KiCad PCB (*.kicad_pcb)")
