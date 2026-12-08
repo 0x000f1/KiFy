@@ -1,6 +1,8 @@
 import json
+import traceback
+from copy import deepcopy
 from pathlib import Path
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
@@ -11,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from ..config import KifyConfig, NET_CLASSES
 from ..datasheet_db import DatasheetDB
-from ..engine import VerificationEngine, export_report_csv, export_report_markdown
+from ..engine import export_report_csv, export_report_markdown
 from ..kicad_parser import parse_kicad_pcb
 from ..models import BoardModel, CheckResult, Component, load_project_db, save_project_db
 from ..netlist import (
@@ -20,12 +22,12 @@ from ..netlist import (
     compare_board_netlist,
     load_schematic_netlist,
 )
-from ..physics import run_physics_simulation, scaled_comp_power
-from ..profiles import SimulationProfileStore, compare_profiles
+from ..physics import scaled_comp_power
+from ..profiles import ProfileComparison, SimulationProfileStore, compare_profiles
+from ..simulation import SimulationCache, SimulationSnapshot, run_board_simulation
 from ..spice import run_ngspice_simulation
 from ..signal_sim import (
     StressEvent,
-    analyze_stress_failures,
     classify_net,
     simulated_net_current_a,
     simulate_signal_packet,
@@ -35,6 +37,58 @@ from .board_3d import Board3DWidget
 from .dialogs import ComponentInspectorDialog, SettingsDialog
 from .plots_tab import SimulationAndProofsTab
 from .theme import get_stylesheet
+
+
+class _WorkerSignals(QObject):
+    finished = Signal(str, object, str)
+
+
+class _SimulationTask(QRunnable):
+    def __init__(self, key: str, board: BoardModel, db: DatasheetDB, cfg: KifyConfig):
+        super().__init__()
+        self.key = key
+        self.board = board
+        self.db = db
+        self.cfg = cfg
+        self.signals = _WorkerSignals()
+
+    def run(self):
+        try:
+            snapshot = run_board_simulation(self.board, self.db, self.cfg)
+        except Exception:
+            self.signals.finished.emit(self.key, None, traceback.format_exc())
+        else:
+            self.signals.finished.emit(self.key, snapshot, "")
+
+
+class _ProfileComparisonTask(QRunnable):
+    def __init__(
+        self,
+        board: BoardModel,
+        db: DatasheetDB,
+        cfg: KifyConfig,
+        store: SimulationProfileStore,
+        names: list[str],
+        cache: SimulationCache,
+    ):
+        super().__init__()
+        self.board = board
+        self.db = db
+        self.cfg = cfg
+        self.store = store
+        self.names = names
+        self.cache = cache
+        self.signals = _WorkerSignals()
+
+    def run(self):
+        try:
+            result = compare_profiles(
+                self.board, self.db, self.cfg, self.store, self.names, self.cache
+            )
+        except Exception:
+            self.signals.finished.emit("", None, traceback.format_exc())
+        else:
+            self.signals.finished.emit("", result, "")
 
 
 class MainWindow(QMainWindow):
@@ -49,6 +103,12 @@ class MainWindow(QMainWindow):
         self.schematic_netlist: SchematicNetlist | None = None
         self.layer_checks: dict[str, QCheckBox] = {}
         self.profile_store: SimulationProfileStore | None = None
+        self.simulation_cache = SimulationCache()
+        self.simulation_pool = QThreadPool(self)
+        self.simulation_pool.setMaxThreadCount(2)
+        self.pending_simulations: set[str] = set()
+        self.active_simulation_key: str | None = None
+        self.run_button: QPushButton | None = None
 
         self.setWindowTitle("KiFy v0.3 — KiCad Multi-Layer Verifier, Impedance & Thermal Studio")
         self.resize(1500, 880)
@@ -83,7 +143,8 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
         b_open = QPushButton("Open PCB"); b_open.setObjectName("primary"); b_open.clicked.connect(self.load_pcb)
-        b_run = QPushButton("Run Sim & Checks"); b_run.clicked.connect(self.run_all)
+        b_run = QPushButton("Run Simulation (OK)"); b_run.clicked.connect(self.run_all)
+        self.run_button = b_run
         b_save = QPushButton("Save KiFy.json"); b_save.clicked.connect(self.save_sidecar)
         b_fit = QPushButton("Fit View"); b_fit.clicked.connect(lambda: self.board_2d.fit_board())
         for w in (b_open, b_run, b_save, b_fit):
@@ -346,16 +407,17 @@ class MainWindow(QMainWindow):
     def _update_inspector(self, comp: Component | None):
         if not comp or not self.board:
             return
-        t_c = self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
+        thermal = self.board.thermal
+        t_c = thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c) if thermal else 0.0
         p_w = scaled_comp_power(comp, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
         junction_temp = (
-            self.board.thermal.comp_junction_temps_c.get(comp.ref)
-            if self.board.thermal else None
+            thermal.comp_junction_temps_c.get(comp.ref) if thermal else None
         )
         junction_line = (
             f"Estimated junction: {junction_temp:.1f} ± "
-            f"{self.board.thermal.comp_temp_uncertainty_c.get(comp.ref, 0.0):.1f} °C"
-            if junction_temp is not None else "Estimated junction: unavailable (thermal resistance not set)"
+            f"{thermal.comp_temp_uncertainty_c.get(comp.ref, 0.0):.1f} °C"
+            if junction_temp is not None and thermal is not None
+            else "Estimated junction: unavailable (thermal resistance not set)"
         )
         power_nets = {
             pin.net for pin in comp.pins
@@ -382,9 +444,12 @@ class MainWindow(QMainWindow):
 
     def _rebuild_layer_panel(self):
         while self.layer_box.count():
-            it = self.layer_box.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+            item = self.layer_box.takeAt(0)
+            if item is None:
+                break
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
         self.layer_checks.clear()
         if not self.board:
             return
@@ -404,6 +469,7 @@ class MainWindow(QMainWindow):
             chk.setChecked(True)
             chk.setStyleSheet(f"QCheckBox {{ color: {self.cfg.layer_colors.get(lname, '#e6edf3')}; font-weight: bold; }}")
             chk.toggled.connect(self._sync_layers)
+            chk.clicked.connect(lambda _checked, name=lname: self._activate_layer_from_checkbox(name))
             self.layer_box.addWidget(chk)
             self.layer_checks[lname] = chk
         self._sync_layers()
@@ -430,10 +496,18 @@ class MainWindow(QMainWindow):
         if self.board and self.board_2d.selected_ref:
             self._update_inspector(self.board.components.get(self.board_2d.selected_ref))
 
+    def _activate_layer_from_checkbox(self, layer: str):
+        if self.active_layer_cb.currentText() != layer:
+            self.active_layer_cb.setCurrentText(layer)
+
     def _set_layer_preset(self, mode: str):
         for n, c in self.layer_checks.items():
             c.setChecked(True if mode == "all" else (n == "F.Cu" if mode == "top" else n == "B.Cu"))
         self.chk_flip.setChecked(mode == "bot")
+        if mode == "top" and "F.Cu" in self.board_2d.visible_layers:
+            self.active_layer_cb.setCurrentText("F.Cu")
+        elif mode == "bot" and "B.Cu" in self.board_2d.visible_layers:
+            self.active_layer_cb.setCurrentText("B.Cu")
 
     def _apply_3d_preset(self, preset: str):
         self.board_3d.set_preset(preset)
@@ -625,13 +699,19 @@ class MainWindow(QMainWindow):
             self.profile_store = SimulationProfileStore(
                 Path(path).with_suffix(".kify-profiles.json")
             )
+            try:
+                self.profile_store.ensure_reference_snapshots(self.cfg)
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                QMessageBox.warning(self, "Snapshot Profiles Unavailable", str(exc))
+                self.profile_store = None
             self._populate_simulation_profiles()
             self._rebuild_layer_panel()
             self._populate_objects()
             self._populate_nets()
-            self.run_all()
-            self.board_2d.set_data(self.board, self.results, self.stress_events)
+            self.board_2d.set_data(self.board, [], [])
             self.board_3d.set_board(self.board)
+            self.run_all()
+            self._preload_reference_snapshots()
             tag = " [Loaded KiFy.json]" if loaded_db else ""
             self.setWindowTitle(f"KiFy v0.3 — {self.board.title or Path(path).name}{tag}")
         except Exception as exc:
@@ -663,6 +743,107 @@ class MainWindow(QMainWindow):
             return
         self._set_profile_controls_enabled(True)
 
+    def _preload_reference_snapshots(self):
+        if not self.board or not self.profile_store:
+            return
+        names = (
+            "Room temperature — 25 °C",
+            "Outdoor average — 10 °C reference",
+        )
+        scheduled = 0
+        for name in names:
+            profile_cfg = deepcopy(self.cfg)
+            try:
+                self.profile_store.apply(name, profile_cfg)
+            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                QMessageBox.critical(self, "Snapshot Preload Failed", str(exc))
+                return
+            key = self.simulation_cache.key_for(self.board, profile_cfg)
+            if self.simulation_cache.contains(key) or key in self.pending_simulations:
+                continue
+            self._start_simulation_task(key, profile_cfg)
+            scheduled += 1
+        message = (
+            "Preloading room-temperature and outdoor-reference snapshots in the background…"
+            if scheduled else "Reference snapshots are already cached."
+        )
+        self.status.showMessage(message, 5000)
+
+    def _start_simulation_task(self, key: str, cfg: KifyConfig):
+        if not self.board or key in self.pending_simulations:
+            return
+        task = _SimulationTask(key, deepcopy(self.board), deepcopy(self.db), deepcopy(cfg))
+        task.signals.finished.connect(self._on_simulation_task_finished)
+        self.pending_simulations.add(key)
+        self.simulation_pool.start(task)
+
+    def _on_simulation_task_finished(self, key: str, result: object, error: str):
+        self.pending_simulations.discard(key)
+        if error:
+            if key == self.active_simulation_key:
+                self.active_simulation_key = None
+                if self.run_button:
+                    self.run_button.setEnabled(True)
+                self.sim_tab.set_running(False)
+                QMessageBox.critical(self, "Simulation Failed", error)
+            else:
+                self.status.showMessage(f"Snapshot preload failed: {error.splitlines()[-1]}", 10000)
+            return
+        if not isinstance(result, SimulationSnapshot):
+            if key == self.active_simulation_key:
+                self.active_simulation_key = None
+                if self.run_button:
+                    self.run_button.setEnabled(True)
+                self.sim_tab.set_running(False)
+            QMessageBox.critical(self, "Simulation Failed", "Simulation worker returned an invalid result.")
+            return
+        self.simulation_cache.put(key, result)
+        if key != self.active_simulation_key:
+            return
+        self.active_simulation_key = None
+        if self.run_button:
+            self.run_button.setEnabled(True)
+        self.sim_tab.set_running(False)
+        self._apply_simulation_snapshot(result)
+        self.status.showMessage("Simulation complete. Results cached.", 5000)
+
+    def _apply_simulation_snapshot(self, snapshot: SimulationSnapshot):
+        self.board = snapshot.board
+        self.results = snapshot.results
+        self.stress_events = snapshot.stress_events
+        self.board_2d.board = self.board
+        self.board_3d.set_board(self.board)
+        self._populate_components()
+        self._populate_results()
+        self.board_2d.results = self.results
+        self.board_2d.stress_events = self.stress_events
+        self.board_2d.refresh_overlays()
+        self.board_3d.update()
+        self.sim_tab.refresh(self.board)
+        if self.schematic_netlist:
+            self._populate_netlist_report()
+        self.stress_table.setRowCount(len(self.stress_events))
+        for row, event in enumerate(self.stress_events):
+            values = [str(event.rank), event.ref, event.severity, event.reason]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.stress_table.setItem(row, col, item)
+        self.stress_table.resizeColumnsToContents()
+
+        if self.board_2d.selected_ref:
+            self._update_inspector(self.board.components.get(self.board_2d.selected_ref))
+
+        n_p = sum(1 for r in self.results if r.severity == "PASS")
+        n_w = sum(1 for r in self.results if r.severity == "WARN")
+        n_f = sum(1 for r in self.results if r.severity == "FAIL")
+        tm = self.board.thermal.max_temp_c if self.board.thermal else 0.0
+        self.lbl_summary.setText(f"PASS: {n_p} | WARN: {n_w} | FAIL: {n_f} | Tmax: {tm:.1f}°C")
+        bg = "#196c2e" if n_f == 0 and n_w == 0 else ("#9e6a03" if n_f == 0 else "#b62324")
+        self.lbl_summary.setStyleSheet(
+            f"background: {bg}; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
+        )
+
     def _save_simulation_profile(self):
         if not self.profile_store:
             return
@@ -693,54 +874,61 @@ class MainWindow(QMainWindow):
         if len(names) < 2:
             QMessageBox.information(self, "Compare Profiles", "Select at least two profiles to compare.")
             return
-        try:
-            comparisons = compare_profiles(self.board, self.db, self.cfg, self.profile_store, names)
-            self.profile_report.setPlainText("\n\n".join(
-                f"{item.name}\n"
-                f"  Operating point: {item.vin_v:.2f} V, {item.load_a:.2f} A, "
-                f"{item.duration_min / 60.0:.2f} h\n"
-                f"  Board peak: {item.max_temp_c:.1f} °C ({item.hotspot_component})\n"
-                f"  Verification: {item.fail_count} FAIL, {item.warn_count} WARN\n"
-                f"  First estimated stress event: {item.first_stress_event}"
-                for item in comparisons
-            ))
-        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-            QMessageBox.critical(self, "Profile Comparison Error", str(exc))
+        task = _ProfileComparisonTask(
+            deepcopy(self.board),
+            deepcopy(self.db),
+            deepcopy(self.cfg),
+            self.profile_store,
+            names,
+            self.simulation_cache,
+        )
+        task.signals.finished.connect(self._on_profile_comparison_finished)
+        self.profile_compare_btn.setEnabled(False)
+        self.status.showMessage("Comparing profiles in the background…")
+        self.simulation_pool.start(task)
+
+    def _on_profile_comparison_finished(self, _key: str, result: object, error: str):
+        self.profile_compare_btn.setEnabled(True)
+        if error:
+            QMessageBox.critical(self, "Profile Comparison Error", error)
+            return
+        if not isinstance(result, list):
+            QMessageBox.critical(self, "Profile Comparison Error", "Comparison worker returned an invalid result.")
+            return
+        comparisons = [item for item in result if isinstance(item, ProfileComparison)]
+        if len(comparisons) != len(result):
+            QMessageBox.critical(self, "Profile Comparison Error", "Comparison worker returned malformed data.")
+            return
+        self.profile_report.setPlainText("\n\n".join(
+            f"{item.name}\n"
+            f"  Operating point: {item.vin_v:.2f} V, {item.load_a:.2f} A, "
+            f"{item.duration_min / 60.0:.2f} h\n"
+            f"  Board peak: {item.max_temp_c:.1f} °C ({item.hotspot_component})\n"
+            f"  Verification: {item.fail_count} FAIL, {item.warn_count} WARN\n"
+            f"  First estimated stress event: {item.first_stress_event}"
+            for item in comparisons
+        ))
+        self.status.showMessage("Profile comparison complete.", 5000)
 
     def run_all(self):
         if not self.board:
             return
-        run_physics_simulation(self.board, self.cfg)
-        self.stress_events = analyze_stress_failures(self.board, self.db, self.cfg)
-        self.results = VerificationEngine(self.board, self.db, self.cfg).run_all()
-        self._populate_components()
-        self._populate_results()
-        self.board_2d.results = self.results
-        self.board_2d.stress_events = self.stress_events
-        self.board_2d.refresh_overlays()
-        self.board_3d.update()
-        self.sim_tab.refresh(self.board)
-        if self.schematic_netlist:
-            self._populate_netlist_report()
-        self.stress_table.setRowCount(len(self.stress_events))
-        for row, event in enumerate(self.stress_events):
-            values = [str(event.rank), event.ref, event.severity, event.reason]
-            for col, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.stress_table.setItem(row, col, item)
-        self.stress_table.resizeColumnsToContents()
-
-        if self.board_2d.selected_ref:
-            self._update_inspector(self.board.components.get(self.board_2d.selected_ref))
-
-        n_p = sum(1 for r in self.results if r.severity == "PASS")
-        n_w = sum(1 for r in self.results if r.severity == "WARN")
-        n_f = sum(1 for r in self.results if r.severity == "FAIL")
-        tm = self.board.thermal.max_temp_c if self.board.thermal else 0.0
-        self.lbl_summary.setText(f"PASS: {n_p} | WARN: {n_w} | FAIL: {n_f} | Tmax: {tm:.1f}°C")
-        bg = "#196c2e" if n_f == 0 and n_w == 0 else ("#9e6a03" if n_f == 0 else "#b62324")
-        self.lbl_summary.setStyleSheet(f"background: {bg}; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;")
+        key = self.simulation_cache.key_for(self.board, self.cfg)
+        self.active_simulation_key = key
+        cached = self.simulation_cache.get(key)
+        if cached:
+            self.active_simulation_key = None
+            if self.run_button:
+                self.run_button.setEnabled(True)
+            self.sim_tab.set_running(False)
+            self._apply_simulation_snapshot(cached)
+            self.status.showMessage("Loaded simulation from cache.", 4000)
+            return
+        if self.run_button:
+            self.run_button.setEnabled(False)
+        self.sim_tab.set_running(True)
+        self.status.showMessage("Running simulation in the background…")
+        self._start_simulation_task(key, self.cfg)
 
     def _populate_components(self):
         if not self.board:
@@ -763,7 +951,10 @@ class MainWindow(QMainWindow):
     def _open_comp_inspector(self, row: int, _col: int):
         if not self.board:
             return
-        ref = self.comp_table.item(row, 1).text()
+        item = self.comp_table.item(row, 1)
+        if not item:
+            return
+        ref = item.text()
         comp = self.board.components.get(ref)
         if comp:
             dlg = ComponentInspectorDialog(comp, self)

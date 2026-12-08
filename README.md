@@ -15,7 +15,7 @@ KiFy is a local desktop application for exploring KiCad PCB layouts and reviewin
 - **Signal and stress screening** — inspect assigned I²C, UART, CAN, PWM, USB, and watchdog nets; estimate likely voltage, current, and thermal stress events.
 - **KiCad schematic connectivity** — import a schematic or XML netlist to compare schematic pins against PCB pads and review power-net assignments.
 - **ngspice integration** — run operating-point analysis for exported KiCad schematic netlists or existing SPICE files, then inspect node voltages and device currents.
-- **Simulation profiles** — save named operating conditions beside a board, reload them, and compare thermal peaks and verification results without changing the active board state.
+- **Simulation profiles** — save named operating conditions beside a board, reload them, and compare thermal peaks and verification results without changing the active board state. Room-temperature (25 °C) and outdoor-reference (10 °C) snapshots are created and preloaded in the background when a board opens.
 - **Project data and reports** — preserve component overrides in `KiFy.json`; export verification results as Markdown or CSV.
 
 ## Requirements
@@ -61,7 +61,7 @@ python main.py
 ## Getting started
 
 1. Launch KiFy and open a `.kicad_pcb` file with **Open PCB** or `Ctrl+O`.
-2. Set the input voltage, load current, run duration, ambient temperature, substrate, and rail currents in **Settings** or the simulation controls.
+2. Enter voltage, current, runtime, and ambient temperature in **Simulation, Plots & Proofs**. Editing values does not start work; click **Run Simulation (OK)** when the operating point is ready. Quick buttons apply the room and outdoor-reference snapshots.
 3. Use the layer and net panels to focus the board view. Hover over or select a component to inspect its estimated temperature, power, ratings, and pins.
 4. Run **Run Sim & Checks** to refresh the thermal model and verification report.
 5. To compare operating cases, open **Simulation Profiles**, save each condition with a distinct name, select two or more profiles, and choose **Compare Selected**.
@@ -112,6 +112,8 @@ The test suite includes parser, verification, profile, and ngspice-backed cases.
 ## Engineering scope and limitations
 
 KiFy is an **analysis aid**, not a sign-off tool. Board temperature, component heating, current distribution, signal-integrity checks, route-length skew, and failure ordering are estimates based on PCB geometry, configured conditions, and available component data. Results depend on the quality of the imported layout, net classes, stackup, loads, and datasheet parameters.
+
+Repeated runs with identical board inputs and settings can reuse an in-memory simulation result. The cache is session-local; the named reference conditions are saved beside the PCB, so they can be recalculated and preloaded when the board is opened again. The outdoor value is a configurable reference scenario, not location-specific weather data.
 
 The built-in protocol checks are static topology and rule heuristics: they do not transmit packets or verify electrical reception on hardware. The thermal solver is not a calibrated CFD or package-level thermal model. ngspice results depend on the supplied models and netlist and are not automatically fed into the PCB thermal model. Always confirm critical designs with component datasheets, a qualified circuit/thermal workflow, and appropriate laboratory testing.
 

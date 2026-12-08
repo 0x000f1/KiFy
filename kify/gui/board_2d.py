@@ -2,7 +2,7 @@ import math
 from typing import Dict, List, Optional, Set
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF, QTransform
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PySide6.QtWidgets import QWidget
 
 from ..config import KifyConfig
@@ -319,20 +319,25 @@ class Board2DWidget(QWidget):
                     p.setPen(Qt.NoPen)
                     p.drawPolygon(poly, Qt.OddEvenFill)
 
-                    # Animated current flow particles across Power Copper Pours (e.g. In2.Cu +V_IN_MAIN, +5V, +3.3V)!
+                    # Animate clipped flow streaks instead of a dense grid of dots.
                     if is_pwr_flow and brect.width() > 3.0 and brect.height() > 3.0:
-                        pcol = self._power_flow_color(znet).lighter(140)
-                        p.setBrush(QBrush(pcol))
-                        step_xy = 5.5
-                        y_cur = brect.top() + 2.0
-                        while y_cur < brect.bottom() - 1.5:
-                            x_cur = brect.left() + (self._anim_phase * step_xy)
-                            while x_cur < brect.right() - 1.5:
-                                pt = QPointF(x_cur, y_cur)
-                                if poly.containsPoint(pt, Qt.OddEvenFill):
-                                    p.drawEllipse(pt, 0.32, 0.32)
-                                x_cur += step_xy
-                            y_cur += step_xy
+                        p.save()
+                        streak_clip = QPainterPath()
+                        streak_clip.addPolygon(poly)
+                        p.setClipPath(streak_clip, Qt.IntersectClip)
+                        streak_color = self._power_flow_color(znet).lighter(155)
+                        streak_color.setAlpha(185)
+                        streak_pen = QPen(streak_color, 0.14)
+                        p.setPen(streak_pen)
+                        step = 5.5
+                        x_start = brect.left() - brect.height() + self._anim_phase * step
+                        while x_start < brect.right():
+                            p.drawLine(
+                                QPointF(x_start, brect.top()),
+                                QPointF(x_start + brect.height(), brect.bottom()),
+                            )
+                            x_start += step
+                        p.restore()
             p.restore()
 
         # 4. Multi-Layer Tracks + Current Flow + Packet Animation
@@ -368,10 +373,16 @@ class Board2DWidget(QWidget):
 
                 if self.view_mode == "Animated Current Flow" and classify_net(tr.net, self.board, self.cfg) in ("POWER_FLAG", "GND"):
                     f = self._anim_phase
-                    p.setPen(Qt.NoPen)
-                    p.setBrush(QBrush(self._power_flow_color(tr.net)))
-                    rad = max(2.2, min(5.0, 1.8 + tr.sim_current_a * 0.55))
-                    p.drawEllipse(QPointF(p1.x() + (p2.x() - p1.x()) * f, p1.y() + (p2.y() - p1.y()) * f), rad, rad)
+                    trail_start = max(0.0, f - 0.18)
+                    flow_pen = QPen(self._power_flow_color(tr.net).lighter(155), max(2.0, tr.width_mm * self.zoom * 1.6))
+                    flow_pen.setCapStyle(Qt.RoundCap)
+                    p.setPen(flow_pen)
+                    p.drawLine(
+                        QPointF(p1.x() + (p2.x() - p1.x()) * trail_start,
+                                p1.y() + (p2.y() - p1.y()) * trail_start),
+                        QPointF(p1.x() + (p2.x() - p1.x()) * f,
+                                p1.y() + (p2.y() - p1.y()) * f),
+                    )
 
                 if in_pkt:
                     f = self._anim_phase
@@ -384,7 +395,15 @@ class Board2DWidget(QWidget):
             for v in self.board.vias:
                 pt = self._w2s(v.x, v.y)
                 r_out, r_in = max(1.8, (v.size_mm / 2.0) * self.zoom), max(0.8, (v.drill_mm / 2.0) * self.zoom)
-                vc = QColor("#00f5d4") if v.net in self.packet_nets else (QColor("#ffef5a") if (self.highlighted_net and v.net == self.highlighted_net) else QColor(self.cfg.layer_colors.get("Via", "#c8d1dc")))
+                if v.net in self.packet_nets:
+                    vc = QColor("#00f5d4")
+                elif self.highlighted_net and v.net == self.highlighted_net:
+                    vc = QColor("#ffef5a")
+                elif self.view_mode == "Animated Current Flow":
+                    flow_net = classify_net(v.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                    vc = self._power_flow_color(v.net) if flow_net else QColor("#38414d")
+                else:
+                    vc = QColor(self.cfg.layer_colors.get("Via", "#c8d1dc"))
                 p.setPen(Qt.NoPen); p.setBrush(QBrush(vc)); p.drawEllipse(pt, r_out, r_out)
                 p.setBrush(QBrush(QColor("#0d1015"))); p.drawEllipse(pt, r_in, r_in)
 
@@ -409,7 +428,15 @@ class Board2DWidget(QWidget):
                 for pin in comp.pins:
                     ppt = self._w2s(pin.x, pin.y)
                     pw, ph = max(2.0, pin.size_x * self.zoom), max(2.0, pin.size_y * self.zoom)
-                    pc = QColor("#00f5d4") if pin.net in self.packet_nets else (QColor("#ffef5a") if (self.highlighted_net and pin.net == self.highlighted_net) else QColor("#d4af37"))
+                    if pin.net in self.packet_nets:
+                        pc = QColor("#00f5d4")
+                    elif self.highlighted_net and pin.net == self.highlighted_net:
+                        pc = QColor("#ffef5a")
+                    elif self.view_mode == "Animated Current Flow":
+                        flow_net = classify_net(pin.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                        pc = self._power_flow_color(pin.net) if flow_net else QColor("#3a4653")
+                    else:
+                        pc = QColor("#d4af37")
                     p.setPen(Qt.NoPen); p.setBrush(QBrush(pc))
                     if pin.is_tht:
                         r = max(pw, ph) / 2.0

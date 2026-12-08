@@ -182,9 +182,16 @@ class Board3DWidget(QWidget):
                 p.drawLine(p1, p2)
                 if self.render_mode == "3D Current Flow" and tr.sim_current_a >= 0.25:
                     f = self._anim_phase
-                    p.setPen(Qt.NoPen)
-                    p.setBrush(QBrush(QColor("#ffe66d")))
-                    p.drawEllipse(QPointF(p1.x() + (p2.x() - p1.x()) * f, p1.y() + (p2.y() - p1.y()) * f), 3.0, 3.0)
+                    trail_start = max(0.0, f - 0.18)
+                    flow_pen = QPen(QColor("#ffe66d"), 3.0)
+                    flow_pen.setCapStyle(Qt.RoundCap)
+                    p.setPen(flow_pen)
+                    p.drawLine(
+                        QPointF(p1.x() + (p2.x() - p1.x()) * trail_start,
+                                p1.y() + (p2.y() - p1.y()) * trail_start),
+                        QPointF(p1.x() + (p2.x() - p1.x()) * f,
+                                p1.y() + (p2.y() - p1.y()) * f),
+                    )
 
             if self.cfg.show_3d_bodies and lname in ("F.Cu", "B.Cu"):
                 z_dir = 1.0 if lname == "F.Cu" else -1.0

@@ -2,7 +2,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QSlider, QSplitter, QTextEdit, QVBoxLayout, QWidget,
+    QPushButton, QDoubleSpinBox, QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..config import KifyConfig, PCB_SUBSTRATES
@@ -101,7 +101,7 @@ class ThermalPlotCanvas(QWidget):
 
 
 class SimulationAndProofsTab(QWidget):
-    """Live V/I/Tamb Sliders + Substrate Selector + Thermal Plot + Editable Physics Formulas."""
+    """Explicit operating-point inputs, thermal plots, and editable physics formulas."""
 
     simulationChanged = Signal()
     exportPlotRequested = Signal()
@@ -117,57 +117,51 @@ class SimulationAndProofsTab(QWidget):
 
         ctrl_box = QGroupBox("Live Operating Point & PCB Substrate")
         ctrl_lay = QVBoxLayout(ctrl_box)
-
-        self.lbl_vin = QLabel(f"Vin: {self.cfg.sim_vin_v:.1f} V")
-        self.sl_vin = QSlider(Qt.Horizontal)
-        self.sl_vin.setRange(10, 1000)
-        self.sl_vin.setValue(int(self.cfg.sim_vin_v * 10))
-        self.sl_vin.valueChanged.connect(self._on_sliders)
-
-        self.lbl_i = QLabel(f"Iload: {self.cfg.sim_iload_a:.1f} A")
-        self.sl_i = QSlider(Qt.Horizontal)
-        self.sl_i.setRange(1, 150)
-        self.sl_i.setValue(int(self.cfg.sim_iload_a * 10))
-        self.sl_i.valueChanged.connect(self._on_sliders)
-
-        self.lbl_duration = QLabel()
-        hours, minutes = divmod(int(self.cfg.sim_duration_min), 60)
-        self.lbl_duration.setText(f"Runtime: {hours} h {minutes:02} min" if hours else f"Runtime: {minutes} min")
-        self.sl_duration = QSlider(Qt.Horizontal)
-        self.sl_duration.setRange(1, 600)
-        self.sl_duration.setValue(max(1, min(600, int(self.cfg.sim_duration_min))))
-        self.sl_duration.valueChanged.connect(self._on_sliders)
-
-        self.lbl_t = QLabel(f"Tamb: {self.cfg.ambient_temp_c:.0f} °C")
-        self.sl_t = QSlider(Qt.Horizontal)
-        self.sl_t.setRange(10, 65)
-        self.sl_t.setValue(int(self.cfg.ambient_temp_c))
-        self.sl_t.valueChanged.connect(self._on_sliders)
-
+        self.vin_input = self._number_input(0.1, 100.0, self.cfg.sim_vin_v, 2, " V")
+        self.current_input = self._number_input(0.1, 15.0, self.cfg.sim_iload_a, 2, " A")
+        self.ambient_input = self._number_input(-20.0, 85.0, self.cfg.ambient_temp_c, 1, " °C")
+        self.runtime_input = self._number_input(
+            1.0 / 60.0, 10.0, self.cfg.sim_duration_min / 60.0, 2, " h"
+        )
         self.sub_cb = QComboBox()
         self.sub_cb.addItems(list(PCB_SUBSTRATES.keys()))
         self.sub_cb.setCurrentText(self.cfg.substrate)
-        self.sub_cb.currentTextChanged.connect(self._on_substrate)
+        self.sub_cb.setMinimumWidth(190)
+        self.vin_input.setFixedWidth(115)
+        self.current_input.setFixedWidth(115)
+        self.ambient_input.setFixedWidth(115)
+        self.runtime_input.setFixedWidth(115)
+        inputs = QHBoxLayout()
+        for label, widget in (
+            ("Vin", self.vin_input),
+            ("Load", self.current_input),
+            ("Tamb", self.ambient_input),
+            ("Runtime", self.runtime_input),
+            ("Substrate", self.sub_cb),
+        ):
+            inputs.addWidget(QLabel(label))
+            inputs.addWidget(widget)
+        inputs.addStretch()
+        ctrl_lay.addLayout(inputs)
 
         btn_png = QPushButton("Export Plot PNG")
         btn_png.clicked.connect(self.exportPlotRequested.emit)
-
-        operating_row = QHBoxLayout()
-        for label, slider in (
-            (self.lbl_vin, self.sl_vin),
-            (self.lbl_i, self.sl_i),
-            (self.lbl_t, self.sl_t),
-        ):
-            operating_row.addWidget(label)
-            operating_row.addWidget(slider, 1)
-        runtime_row = QHBoxLayout()
-        runtime_row.addWidget(self.lbl_duration)
-        runtime_row.addWidget(self.sl_duration, 1)
-        runtime_row.addWidget(QLabel("Substrate:"))
-        runtime_row.addWidget(self.sub_cb)
-        runtime_row.addWidget(btn_png)
-        ctrl_lay.addLayout(operating_row)
-        ctrl_lay.addLayout(runtime_row)
+        self.run_button = QPushButton("Run Simulation (OK)")
+        self.run_button.setObjectName("primary")
+        self.run_button.clicked.connect(self._apply_operating_point)
+        actions = QHBoxLayout()
+        self.room_snapshot_button = QPushButton("Room snapshot · 25 °C")
+        self.room_snapshot_button.clicked.connect(lambda: self._run_ambient_preset(25.0))
+        self.outdoor_snapshot_button = QPushButton("Outdoor average · 10 °C")
+        self.outdoor_snapshot_button.clicked.connect(lambda: self._run_ambient_preset(10.0))
+        actions.addWidget(self.room_snapshot_button)
+        actions.addWidget(self.outdoor_snapshot_button)
+        actions.addStretch()
+        actions.addWidget(btn_png)
+        actions.addWidget(self.run_button)
+        actions.insertWidget(0, QLabel("Quick snapshots:"))
+        ctrl_lay.addLayout(actions)
+        ctrl_lay.addWidget(QLabel("Edits are staged. Click Run Simulation (OK) to recalculate."))
         root.addWidget(ctrl_box)
 
         split = QSplitter(Qt.Horizontal)
@@ -189,6 +183,7 @@ class SimulationAndProofsTab(QWidget):
         self.ed_fb = QLineEdit(self.cfg.formula_fb_vout)
         btn_apply_f = QPushButton("Apply Formulas & Re-Simulate")
         btn_apply_f.clicked.connect(self._apply_formulas)
+        self.formula_button = btn_apply_f
         fl.addRow("Microstrip Z₀:", self.ed_z0)
         fl.addRow("IPC Ampacity:", self.ed_amp)
         fl.addRow("Buck Vout:", self.ed_fb)
@@ -199,25 +194,44 @@ class SimulationAndProofsTab(QWidget):
         split.setSizes([640, 480])
         root.addWidget(split, 1)
 
-    def _on_sliders(self):
-        self.cfg.sim_vin_v = self.sl_vin.value() / 10.0
-        self.cfg.sim_iload_a = self.sl_i.value() / 10.0
-        self.cfg.ambient_temp_c = float(self.sl_t.value())
-        self.cfg.sim_duration_min = float(self.sl_duration.value())
-        self._update_control_labels()
+    @staticmethod
+    def _number_input(
+        minimum: float, maximum: float, value: float, decimals: int, suffix: str
+    ) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(decimals)
+        spin.setSingleStep(0.1 if decimals > 1 else 1.0)
+        spin.setKeyboardTracking(False)
+        spin.setSuffix(suffix)
+        spin.setValue(value)
+        return spin
+
+    def _run_ambient_preset(self, ambient_temp_c: float):
+        self.ambient_input.setValue(ambient_temp_c)
+        self._apply_operating_point()
+
+    def _apply_operating_point(self):
+        self.cfg.sim_vin_v = self.vin_input.value()
+        self.cfg.sim_iload_a = self.current_input.value()
+        self.cfg.ambient_temp_c = self.ambient_input.value()
+        self.cfg.sim_duration_min = self.runtime_input.value() * 60.0
+        self.cfg.substrate = self.sub_cb.currentText()
         self.simulationChanged.emit()
 
-    def _update_control_labels(self):
-        self.lbl_vin.setText(f"Vin: {self.cfg.sim_vin_v:.1f} V")
-        self.lbl_i.setText(f"Iload: {self.cfg.sim_iload_a:.1f} A")
-        self.lbl_t.setText(f"Tamb: {self.cfg.ambient_temp_c:.0f} °C")
-        hours, minutes = divmod(int(self.cfg.sim_duration_min), 60)
-        duration = f"{hours} h {minutes:02} min" if hours else f"{minutes} min"
-        self.lbl_duration.setText(f"Runtime: {duration}")
-
-    def _on_substrate(self, text: str):
-        self.cfg.substrate = text
-        self.simulationChanged.emit()
+    def set_running(self, running: bool):
+        for widget in (
+            self.vin_input,
+            self.current_input,
+            self.ambient_input,
+            self.runtime_input,
+            self.sub_cb,
+            self.room_snapshot_button,
+            self.outdoor_snapshot_button,
+            self.run_button,
+            self.formula_button,
+        ):
+            widget.setEnabled(not running)
 
     def _apply_formulas(self):
         self.cfg.formula_z0_microstrip = self.ed_z0.text().strip()
@@ -227,22 +241,11 @@ class SimulationAndProofsTab(QWidget):
 
     def refresh(self, board: BoardModel | None):
         self.board = board
-        self.sl_vin.blockSignals(True)
-        self.sl_i.blockSignals(True)
-        self.sl_t.blockSignals(True)
-        self.sl_duration.blockSignals(True)
-        self.sub_cb.blockSignals(True)
-        self.sl_vin.setValue(int(round(self.cfg.sim_vin_v * 10)))
-        self.sl_i.setValue(int(round(self.cfg.sim_iload_a * 10)))
-        self.sl_t.setValue(int(round(self.cfg.ambient_temp_c)))
-        self.sl_duration.setValue(int(round(self.cfg.sim_duration_min)))
+        self.vin_input.setValue(self.cfg.sim_vin_v)
+        self.current_input.setValue(self.cfg.sim_iload_a)
+        self.ambient_input.setValue(self.cfg.ambient_temp_c)
+        self.runtime_input.setValue(self.cfg.sim_duration_min / 60.0)
         self.sub_cb.setCurrentText(self.cfg.substrate)
-        self.sl_vin.blockSignals(False)
-        self.sl_i.blockSignals(False)
-        self.sl_t.blockSignals(False)
-        self.sl_duration.blockSignals(False)
-        self.sub_cb.blockSignals(False)
-        self._update_control_labels()
         self.canvas.refresh(board)
         if not board:
             self.proofs_view.clear()
