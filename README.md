@@ -1,28 +1,120 @@
-# KiFy v0.2
+# KiFy
 
-**Local, Deterministic, KiCad-Style Multi-Layer Hardware Verifier, Impedance & Thermal Simulator (KiCad 8/9/10)**
+**PCB analysis and simulation companion for KiCad**
 
-KiFy parses `.kicad_pcb` files directly—auto-inferring component categories, voltage/current ratings, power dissipation, stackup dielectrics, and pin roles from KiCad metadata without requiring a manual datasheet for every component.
+KiFy is a local desktop application for exploring KiCad PCB layouts and reviewing estimated electrical, thermal, and signal-integrity risks. It reads `.kicad_pcb` files directly and brings board views, engineering checks, simulation controls, and reports together in a KiCad-inspired workspace.
 
-## Highlights
-- **KiCad-Style Workspace:** Dark / Classic / High-Contrast themes, dockable Layer & Appearance Manager (per-layer visibility, Top/Bottom/All presets), Net Highlighter, and live cursor coordinates.
-- **Zero-Redundancy Auto-Inference:** Parses `Value`, `Description`, `pinfunction`, and `pintype` directly from KiCad. YAML datasheets are only needed for hidden IC parameters (like `Vref` or `Vclamp`)—and anything can be overridden live in the GUI.
-- **Full Multi-Layer Physics Engine:**
-  - Analytical Microstrip / Stripline **Impedance ($Z_0$)** from actual PCB stackup (`prepreg`/`core` thickness & $\varepsilon_r$)
-  - **IPC-2152 Ampacity** & track resistance ($m\Omega$)
-  - **2D Finite-Difference Thermal Solver** (component dissipation + trace/zone $I^2R$ estimates + copper spreading, with 1 min–10 h runtime control)
-  - Configurable operating point (1–100 V, 0.1–15 A) and per-rail current estimates
-  - **Animated Current Flow** along classified power nets, copper pours & vias
-- **Interactive 2D & 3D / Exploded Stackup Views:** Switch between Standard KiCad, Impedance ($Z_0$), Current Density, Thermal Heatmap, Animated Current Flow, and Verification Status—both in 2D and rotatable **3D / Exploded Layer View**.
-- **Signal & Failure Analysis:** Net-class heuristics for I2C/UART/CAN and a voltage/current stress screening view.
+> KiFy is an independent community project; it is not affiliated with or endorsed by the KiCad project.
 
-The thermal, current-flow, signal-integrity and failure results are engineering estimates based on PCB geometry and entered operating conditions. Signal checks do not transmit packets to hardware, and stress ordering is not a substitute for circuit simulation, datasheet review or laboratory validation.
+## Features
 
-## Quick Start
+- **Board inspection** — interactive 2D and 3D views, layer visibility, net highlighting, component details, bottom-side heatmap mirroring, and zone rendering.
+- **Electrical and thermal estimates** — trace impedance and ampacity, copper resistance, power-rail currents, copper-zone heating, and transient board temperatures from 1 minute to 10 hours.
+- **Component thermal limits** — enter or load effective thermal resistance, maximum junction temperature, and estimate uncertainty; see junction-limit checks alongside board temperatures.
+- **Verification checks** — capacitor derating, feedback dividers, decoupling distance, I²C pull-ups and rise time, UART connector directions, CAN termination and route-length skew, trace ampacity, and component temperature limits.
+- **Signal and stress screening** — inspect assigned I²C, UART, CAN, PWM, USB, and watchdog nets; estimate likely voltage, current, and thermal stress events.
+- **KiCad schematic connectivity** — import a schematic or XML netlist to compare schematic pins against PCB pads and review power-net assignments.
+- **ngspice integration** — run operating-point analysis for exported KiCad schematic netlists or existing SPICE files, then inspect node voltages and device currents.
+- **Simulation profiles** — save named operating conditions beside a board, reload them, and compare thermal peaks and verification results without changing the active board state.
+- **Project data and reports** — preserve component overrides in `KiFy.json`; export verification results as Markdown or CSV.
+
+## Requirements
+
+- Python 3.10 or newer
+- KiCad PCB files (`.kicad_pcb`)
+- PySide6 and PyYAML (installed from `requirements.txt`)
+
+Optional external tools:
+
+- **KiCad command-line interface (`kicad-cli`)** to export schematic netlists and SPICE netlists from `.kicad_sch` files.
+- **ngspice** to run circuit simulations. KiFy can also open an existing `.cir`, `.sp`, or `.spice` netlist.
+
+KiCad and ngspice are not required to inspect a PCB or run the built-in estimates. The application asks for confirmation before running a SPICE netlist; only run files you trust.
+
+## Installation
+
+Clone the repository and create an isolated Python environment:
+
 ```bash
-git clone git@github.com:0x000f1/KiFy.git
+git clone https://github.com/0x000f1/KiFy.git
 cd KiFy
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python -m venv .venv
+```
+
+Activate the environment:
+
+```bash
+# Linux / macOS
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+```
+
+Install dependencies and launch:
+
+```bash
+python -m pip install -r requirements.txt
 python main.py
 ```
+
+## Getting started
+
+1. Launch KiFy and open a `.kicad_pcb` file with **Open PCB** or `Ctrl+O`.
+2. Set the input voltage, load current, run duration, ambient temperature, substrate, and rail currents in **Settings** or the simulation controls.
+3. Use the layer and net panels to focus the board view. Hover over or select a component to inspect its estimated temperature, power, ratings, and pins.
+4. Run **Run Sim & Checks** to refresh the thermal model and verification report.
+5. To compare operating cases, open **Simulation Profiles**, save each condition with a distinct name, select two or more profiles, and choose **Compare Selected**.
+6. To audit schematic connectivity, import a `.kicad_sch` file or an exported KiCad XML netlist in **Schematic Netlist**.
+7. To run circuit simulation, open **ngspice** and select a schematic or SPICE netlist. Schematic export requires `kicad-cli`; simulation requires ngspice.
+8. Export a Markdown or CSV report from the **Export** menu.
+
+### Datasheet overrides
+
+KiFy loads optional `*.yaml` component specifications from the `datasheets/` directory. A specification can supply parameters that are not reliably available from the PCB, for example:
+
+```yaml
+part: Example regulator
+match_regex: "EXAMPLE-123"
+category: buck_regulator
+power_dissipation_w: 0.4
+thermal_resistance_c_per_w: 42.0
+max_junction_temp_c: 150.0
+thermal_uncertainty_pct: 15.0
+```
+
+Thermal values can also be edited in the component inspector. An effective thermal resistance is required before KiFy can estimate junction temperature; missing values are not silently replaced with a datasheet claim.
+
+## Project files
+
+- `KiFy.json` — project-sidecar settings, component overrides, and last-run summary.
+- `<board-name>.kify-profiles.json` — named simulation profiles stored alongside the PCB.
+- `kify_settings.json` — application-level settings.
+
+These are local JSON files. Keep them with the relevant board when sharing a project configuration.
+
+## Development and tests
+
+Run the unit tests from the repository root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Check Python syntax:
+
+```bash
+python -m compileall -q kify tests
+```
+
+The test suite includes parser, verification, profile, and ngspice-backed cases. The SPICE integration test is skipped when ngspice is unavailable.
+
+## Engineering scope and limitations
+
+KiFy is an **analysis aid**, not a sign-off tool. Board temperature, component heating, current distribution, signal-integrity checks, route-length skew, and failure ordering are estimates based on PCB geometry, configured conditions, and available component data. Results depend on the quality of the imported layout, net classes, stackup, loads, and datasheet parameters.
+
+The built-in protocol checks are static topology and rule heuristics: they do not transmit packets or verify electrical reception on hardware. The thermal solver is not a calibrated CFD or package-level thermal model. ngspice results depend on the supplied models and netlist and are not automatically fed into the PCB thermal model. Always confirm critical designs with component datasheets, a qualified circuit/thermal workflow, and appropriate laboratory testing.
+
+## Contributing
+
+Bug reports and focused improvements are welcome. When reporting an issue, include the KiCad version, operating system, relevant application output, and a minimal project or reproduction where possible. Do not include confidential designs or credentials in public reports.
