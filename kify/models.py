@@ -46,6 +46,9 @@ class Component:
     voltage_rating_v: Optional[float] = None
     current_rating_a: Optional[float] = None
     power_dissipation_w: float = 0.0
+    thermal_resistance_c_per_w: Optional[float] = None
+    max_junction_temp_c: Optional[float] = None
+    thermal_uncertainty_pct: float = 0.0
     v_ref_override: Optional[float] = None
     v_abs_max_override: Optional[float] = None
     measured_voltage_v: Optional[float] = None
@@ -138,6 +141,8 @@ class ThermalResult:
     max_temp_c: float
     hotspot_xy: Tuple[float, float]
     comp_temps: Dict[str, float] = field(default_factory=dict)
+    comp_junction_temps_c: Dict[str, float] = field(default_factory=dict)
+    comp_temp_uncertainty_c: Dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -184,6 +189,9 @@ def save_project_db(board: BoardModel, cfg, results: List[CheckResult]) -> Path:
             "category": c.category,
             "voltage_rating_v": c.voltage_rating_v,
             "power_dissipation_w": c.power_dissipation_w,
+            "thermal_resistance_c_per_w": c.thermal_resistance_c_per_w,
+            "max_junction_temp_c": c.max_junction_temp_c,
+            "thermal_uncertainty_pct": c.thermal_uncertainty_pct,
             "v_ref_override": c.v_ref_override,
             "v_abs_max_override": c.v_abs_max_override,
             "measured_voltage_v": c.measured_voltage_v,
@@ -223,6 +231,9 @@ def load_project_db(board: BoardModel, cfg) -> bool:
             c.category = ov.get("category", c.category)
             c.voltage_rating_v = ov.get("voltage_rating_v", c.voltage_rating_v)
             c.power_dissipation_w = float(ov.get("power_dissipation_w", c.power_dissipation_w))
+            c.thermal_resistance_c_per_w = ov.get("thermal_resistance_c_per_w", c.thermal_resistance_c_per_w)
+            c.max_junction_temp_c = ov.get("max_junction_temp_c", c.max_junction_temp_c)
+            c.thermal_uncertainty_pct = float(ov.get("thermal_uncertainty_pct", c.thermal_uncertainty_pct))
             c.v_ref_override = ov.get("v_ref_override", c.v_ref_override)
             c.v_abs_max_override = ov.get("v_abs_max_override", c.v_abs_max_override)
             c.measured_voltage_v = ov.get("measured_voltage_v", c.measured_voltage_v)

@@ -1,8 +1,13 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from kify.config import KifyConfig
-from kify.models import BoardModel, Component, CopperZone, Pin
+from kify.engine import VerificationEngine
+from kify.models import (
+    BoardModel, Component, CopperZone, Pin, load_project_db, save_project_db,
+)
 from kify.physics import run_physics_simulation
 from kify.signal_sim import (
     analyze_stress_failures,
@@ -50,6 +55,61 @@ class SimulationTests(unittest.TestCase):
         assert board.thermal is not None
         self.assertGreater(board.thermal.max_temp_c, cfg.ambient_temp_c)
         self.assertIn("In2.Cu", board.proofs[2][2])
+
+    def test_datasheet_thermal_model_reports_uncertain_junction_limit(self):
+        cfg = KifyConfig(thermal_grid_res=24)
+        comp = Component(
+            ref="U1",
+            value="Thermal test IC",
+            footprint="Package_SO:SOIC-8",
+            layer="F.Cu",
+            x=25.0,
+            y=25.0,
+            power_dissipation_w=0.1,
+            thermal_resistance_c_per_w=100.0,
+            thermal_uncertainty_pct=20.0,
+        )
+        board = BoardModel(file_path="", components={"U1": comp})
+
+        run_physics_simulation(board, cfg)
+
+        self.assertIsNotNone(board.thermal)
+        assert board.thermal is not None
+        junction_temp = board.thermal.comp_junction_temps_c["U1"]
+        uncertainty = board.thermal.comp_temp_uncertainty_c["U1"]
+        self.assertGreater(junction_temp, board.thermal.comp_temps["U1"])
+        self.assertGreater(uncertainty, 0.0)
+        comp.max_junction_temp_c = junction_temp
+        checks = VerificationEngine(board, SimpleNamespace(), cfg).check_component_junction_limits()
+        self.assertEqual(checks[0].severity, "WARN")
+        self.assertEqual(checks[0].rule_id, "THM-JCT-01")
+
+    def test_component_thermal_overrides_survive_sidecar_round_trip(self):
+        with TemporaryDirectory() as temp_dir:
+            comp = Component(
+                ref="U1",
+                value="IC",
+                footprint="Package_SO:SOIC-8",
+                layer="F.Cu",
+                x=0.0,
+                y=0.0,
+                thermal_resistance_c_per_w=83.5,
+                max_junction_temp_c=150.0,
+                thermal_uncertainty_pct=12.5,
+            )
+            board = BoardModel(
+                file_path=str(Path(temp_dir) / "board.kicad_pcb"),
+                components={"U1": comp},
+            )
+            save_project_db(board, KifyConfig(), [])
+            comp.thermal_resistance_c_per_w = None
+            comp.max_junction_temp_c = None
+            comp.thermal_uncertainty_pct = 0.0
+
+            self.assertTrue(load_project_db(board, KifyConfig()))
+            self.assertEqual(comp.thermal_resistance_c_per_w, 83.5)
+            self.assertEqual(comp.max_junction_temp_c, 150.0)
+            self.assertEqual(comp.thermal_uncertainty_pct, 12.5)
 
     def test_i2c_static_check_finds_pullup(self):
         cfg = KifyConfig()

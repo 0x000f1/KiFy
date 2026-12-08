@@ -23,6 +23,7 @@ class VerificationEngine:
         res.extend(self.check_i2c_pullups())
         res.extend(self.check_trace_ampacity())
         res.extend(self.check_thermal_hotspots())
+        res.extend(self.check_component_junction_limits())
         res.extend(self.check_schematic_netlist())
         return res
 
@@ -172,6 +173,30 @@ class VerificationEngine:
         return [CheckResult("THM-01", sev, hot, f"Peak thermal hotspot ({self.cfg.substrate}, Tamb={self.cfg.ambient_temp_c:.0f}°C)",
             f"{th.max_temp_c:.1f} °C", f"< {self.cfg.thermal_warn_c:.0f} °C",
             f"Hottest: {hot} ({th.comp_temps.get(hot, th.max_temp_c):.1f} °C) @ Vin={self.cfg.sim_vin_v:.1f}V, Iload={self.cfg.sim_iload_a:.1f}A.")]
+
+    def check_component_junction_limits(self) -> List[CheckResult]:
+        if not self.board.thermal:
+            return []
+        out = []
+        thermal = self.board.thermal
+        for ref, comp in self.board.components.items():
+            limit = comp.max_junction_temp_c
+            junction_temp = thermal.comp_junction_temps_c.get(ref)
+            if limit is None or junction_temp is None:
+                continue
+            uncertainty = thermal.comp_temp_uncertainty_c.get(ref, 0.0)
+            low, high = junction_temp - uncertainty, junction_temp + uncertainty
+            severity = "FAIL" if low >= limit else ("WARN" if high >= limit else "PASS")
+            out.append(CheckResult(
+                "THM-JCT-01",
+                severity,
+                ref,
+                f"Estimated junction temperature ({comp.value})",
+                f"{junction_temp:.1f} ± {uncertainty:.1f} °C",
+                f"< {limit:.1f} °C",
+                f"Effective thermal resistance={comp.thermal_resistance_c_per_w:.1f} °C/W.",
+            ))
+        return out
 
 
 def export_report_markdown(path: Path, board: BoardModel, cfg: KifyConfig, results: List[CheckResult]) -> None:

@@ -215,7 +215,20 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
         ref: temp[max(0, min(ny - 1, int((c.center_y - out.min_y) / dy)))][max(0, min(nx - 1, int((c.center_x - out.min_x) / dx)))]
         for ref, c in board.components.items()
     }
-    board.thermal = ThermalResult(temp, min_t, max_t, hot_xy, comp_temps)
+    comp_junction_temps = {}
+    comp_temp_uncertainty = {}
+    for ref, comp in board.components.items():
+        rth = comp.thermal_resistance_c_per_w
+        if rth is None:
+            continue
+        junction_temp = comp_temps[ref] + scaled_comp_power(comp, vin, iload) * rth
+        comp_junction_temps[ref] = junction_temp
+        comp_temp_uncertainty[ref] = (
+            max(0.0, junction_temp - t_amb) * comp.thermal_uncertainty_pct / 100.0
+        )
+    board.thermal = ThermalResult(
+        temp, min_t, max_t, hot_xy, comp_temps, comp_junction_temps, comp_temp_uncertainty
+    )
 
     h_top, er_eff, _ = _dielectric_height_and_er(board, "F.Cu", cfg)
     t_top = board.copper_thickness_mm.get("F.Cu", 0.035)

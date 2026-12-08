@@ -158,6 +158,21 @@ def estimate_power_w(comp: Component, spec: Optional[dict]) -> float:
     return 0.01 if cat == "ic" else 0.0
 
 
+def _optional_spec_float(
+    spec: Optional[dict], key: str, *, allow_zero: bool = False
+) -> Optional[float]:
+    if not spec or spec.get(key) is None:
+        return None
+    try:
+        value = float(spec[key])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid datasheet value for {key}: {spec[key]!r}") from exc
+    if not math.isfinite(value) or value < 0.0 or (value == 0.0 and not allow_zero):
+        requirement = "a non-negative" if allow_zero else "a positive"
+        raise ValueError(f"Datasheet value for {key} must be {requirement} finite number")
+    return value
+
+
 def _kicad_rotate(dx: float, dy: float, deg: float) -> Tuple[float, float]:
     rad = math.radians(-deg)
     return dx * math.cos(rad) - dy * math.sin(rad), dx * math.sin(rad) + dy * math.cos(rad)
@@ -235,6 +250,11 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
             inductance_h=parse_inductance(val) if cat == "inductor" else None,
             voltage_rating_v=parse_voltage(val) or parse_voltage(desc),
             current_rating_a=parse_current(val) or parse_current(desc),
+            thermal_resistance_c_per_w=_optional_spec_float(spec, "thermal_resistance_c_per_w"),
+            max_junction_temp_c=_optional_spec_float(spec, "max_junction_temp_c"),
+            thermal_uncertainty_pct=_optional_spec_float(
+                spec, "thermal_uncertainty_pct", allow_zero=True
+            ) or 0.0,
             datasheet_part=spec["part"] if spec else None,
         )
 

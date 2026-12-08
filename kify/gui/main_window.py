@@ -314,6 +314,15 @@ class MainWindow(QMainWindow):
             return
         t_c = self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
         p_w = scaled_comp_power(comp, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
+        junction_temp = (
+            self.board.thermal.comp_junction_temps_c.get(comp.ref)
+            if self.board.thermal else None
+        )
+        junction_line = (
+            f"Estimated junction: {junction_temp:.1f} ± "
+            f"{self.board.thermal.comp_temp_uncertainty_c.get(comp.ref, 0.0):.1f} °C"
+            if junction_temp is not None else "Estimated junction: unavailable (thermal resistance not set)"
+        )
         power_nets = {
             pin.net for pin in comp.pins
             if pin.net and classify_net(pin.net, self.board, self.cfg) == "POWER_FLAG"
@@ -329,6 +338,7 @@ class MainWindow(QMainWindow):
             f"{comp.ref}  —  {comp.value}\n"
             f"Category : {comp.category}  |  Layer: {comp.layer}\n"
             f"Sim Temp : {t_c:.1f} °C  |  Power: {p_w:.3f} W  |  Power-net I≈{net_i[1]:.2f} A ({net_i[0]})\n"
+            f"{junction_line}  |  Rθ={comp.thermal_resistance_c_per_w or '-'} °C/W  |  Tj max={comp.max_junction_temp_c or '-'} °C\n"
             f"Operating: Vin={self.cfg.sim_vin_v:.1f} V, Iload={self.cfg.sim_iload_a:.1f} A, "
             f"runtime={self.cfg.sim_duration_min / 60.0:.1f} h\n"
             f"V_rating : {comp.voltage_rating_v or '-'} V  |  Size: {comp.bbox_w:.1f}×{comp.bbox_h:.1f} mm\n"

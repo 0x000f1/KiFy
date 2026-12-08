@@ -55,6 +55,25 @@ class ComponentInspectorDialog(QDialog):
         self.pwr_spin.setValue(comp.power_dissipation_w)
         form.addRow("Thermal Power Dissipation (W):", self.pwr_spin)
 
+        self.rth_spin = QDoubleSpinBox()
+        self.rth_spin.setRange(0.0, 1000.0)
+        self.rth_spin.setDecimals(1)
+        self.rth_spin.setSpecialValueText("Unknown / None")
+        self.rth_spin.setValue(comp.thermal_resistance_c_per_w or 0.0)
+        form.addRow("Effective Thermal Resistance (°C/W):", self.rth_spin)
+
+        self.tj_max_spin = QDoubleSpinBox()
+        self.tj_max_spin.setRange(0.0, 250.0)
+        self.tj_max_spin.setSpecialValueText("Unknown / None")
+        self.tj_max_spin.setValue(comp.max_junction_temp_c or 0.0)
+        form.addRow("Maximum Junction Temperature (°C):", self.tj_max_spin)
+
+        self.thermal_uncertainty_spin = QDoubleSpinBox()
+        self.thermal_uncertainty_spin.setRange(0.0, 100.0)
+        self.thermal_uncertainty_spin.setSuffix(" %")
+        self.thermal_uncertainty_spin.setValue(comp.thermal_uncertainty_pct)
+        form.addRow("Thermal Estimate Uncertainty:", self.thermal_uncertainty_spin)
+
         self.vref_spin = QDoubleSpinBox()
         self.vref_spin.setRange(0.0, 20.0)
         self.vref_spin.setDecimals(3)
@@ -100,6 +119,9 @@ class ComponentInspectorDialog(QDialog):
         self.comp.category = self.cat_cb.currentText().strip() or "other"
         self.comp.voltage_rating_v = self.v_rate_spin.value() if self.v_rate_spin.value() > 0 else None
         self.comp.power_dissipation_w = self.pwr_spin.value()
+        self.comp.thermal_resistance_c_per_w = self.rth_spin.value() if self.rth_spin.value() > 0 else None
+        self.comp.max_junction_temp_c = self.tj_max_spin.value() if self.tj_max_spin.value() > 0 else None
+        self.comp.thermal_uncertainty_pct = self.thermal_uncertainty_spin.value()
         self.comp.v_ref_override = self.vref_spin.value() if self.vref_spin.value() > 0 else None
         self.comp.v_abs_max_override = self.vabs_spin.value() if self.vabs_spin.value() > 0 else None
         for pin, cb in zip(self.comp.pins, self.combos):
