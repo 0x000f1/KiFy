@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import math
+import re
 from typing import List, Set
 
 from .config import KifyConfig
@@ -56,6 +57,20 @@ def classify_net(net: str, board: BoardModel, cfg: KifyConfig) -> str:
     if "WDI" in u or "WD_" in u or u == "EN":
         return "WATCHDOG"
     return "SIGNAL"
+
+
+def _net_tokens(net: str) -> Set[str]:
+    return set(re.findall(r"[A-Z0-9]+", net.upper()))
+
+
+def uart_net_directions(net: str) -> Set[str]:
+    tokens = _net_tokens(net)
+    directions = set()
+    if tokens & {"TX", "TXD"}:
+        directions.add("TX")
+    if tokens & {"RX", "RXD"}:
+        directions.add("RX")
+    return directions
 
 
 def simulated_net_current_a(net: str, board: BoardModel, cfg: KifyConfig) -> float:
@@ -211,19 +226,41 @@ def simulate_signal_packet(board: BoardModel, cfg: KifyConfig, protocol: str, pa
                 rep.diagnostics.append("FAIL: Missing I2C pull-up resistors — RX cannot read logic HIGH.")
         else:
             r_eq = 1.0 / sum(1.0 / c.resistance_ohm for c in valid_pullups if c.resistance_ohm)
-            tr_ns = 2.2 * r_eq * 30e-12 * 1e9
+            tr_ns = 2.2 * r_eq * cfg.i2c_bus_capacitance_pf * 1e-3
+            if tr_ns > cfg.i2c_max_rise_time_ns:
+                rep.rx_status = "WARN"
             rep.diagnostics.append(
-                f"PASS: Pull-ups verified ({', '.join(c.ref for c in valid_pullups)}). "
-                f"Estimated rise time @30pF = {tr_ns:.0f} ns."
+                f"{'WARN' if tr_ns > cfg.i2c_max_rise_time_ns else 'PASS'}: Pull-ups verified "
+                f"({', '.join(c.ref for c in valid_pullups)}). Estimated rise time @"
+                f"{cfg.i2c_bus_capacitance_pf:.0f}pF = {tr_ns:.0f} ns "
+                f"(limit {cfg.i2c_max_rise_time_ns:.0f} ns)."
             )
         if rep.esd_protections:
             rep.diagnostics.append(f"PASS: ESD protection active ({', '.join(rep.esd_protections)}).")
     elif protocol == "UART":
-        tx_nets = [n for n in rep.active_nets if "TX" in n.upper()]
-        rx_nets = [n for n in rep.active_nets if "RX" in n.upper()]
-        if tx_nets and rx_nets:
+        tx_nets = [n for n in rep.active_nets if uart_net_directions(n) == {"TX"}]
+        rx_nets = [n for n in rep.active_nets if uart_net_directions(n) == {"RX"}]
+        ambiguous_nets = [n for n in rep.active_nets if uart_net_directions(n) == {"TX", "RX"}]
+        connector_nets = {
+            pin.net for comp in visited_comps if comp.category == "connector"
+            for pin in comp.pins if pin.net in rep.active_nets
+        }
+        if ambiguous_nets:
+            rep.rx_status = "FAIL"
+            rep.diagnostics.append(f"FAIL: UART TX and RX labels share net(s): {', '.join(ambiguous_nets)}.")
+        elif tx_nets and rx_nets:
             rep.diagnostics.append("PASS: Separate TX and RX nets detected (no TX-TX short).")
-            rep.diagnostics.append("CHECK: Verify external peer crosses TX->RX (J3/J6 exposes MCU TX/RX directly).")
+            if connector_nets:
+                connector_directions = {
+                    direction for net in connector_nets for direction in uart_net_directions(net)
+                }
+                if {"TX", "RX"} <= connector_directions:
+                    rep.diagnostics.append("PASS: Connector exposes both UART directions for TX->RX crossover.")
+                else:
+                    rep.rx_status = "WARN"
+                    rep.diagnostics.append("WARN: UART connector is missing a TX or RX direction.")
+            else:
+                rep.diagnostics.append("CHECK: Confirm the external peer crosses TX->RX.")
         else:
             rep.rx_status = "WARN"
             rep.diagnostics.append("WARN: Only one UART direction detected (half-duplex or missing TX/RX label).")
@@ -232,12 +269,26 @@ def simulate_signal_packet(board: BoardModel, cfg: KifyConfig, protocol: str, pa
         if rep.esd_protections:
             rep.diagnostics.append(f"PASS: ESD guard verified ({', '.join(rep.esd_protections)}).")
     elif protocol == "CAN":
-        term = [c for c in visited_comps if c.category == "resistor" and c.resistance_ohm and 100.0 <= c.resistance_ohm <= 140.0]
+        term = [
+            c for c in visited_comps
+            if c.category == "resistor"
+            and c.resistance_ohm
+            and 100.0 <= c.resistance_ohm <= 140.0
+            and len({
+                pin.net for pin in c.pins
+                if pin.net and classify_net(pin.net, board, cfg) == "CAN"
+            }) == 2
+        ]
         if not term:
             rep.rx_status = "WARN"
-            rep.diagnostics.append("WARN: No 120 Ω differential termination resistor detected on CAN_H / CAN_L.")
+            rep.diagnostics.append("WARN: No 100..140 Ω resistor connected across two CAN-class nets.")
+        elif len(term) == 1:
+            rep.rx_status = "WARN"
+            rep.diagnostics.append(
+                f"WARN: One CAN termination detected ({term[0].ref}); verify the far-end bus termination."
+            )
         else:
-            rep.diagnostics.append(f"PASS: CAN termination resistor verified ({term[0].ref} {term[0].value}).")
+            rep.diagnostics.append(f"PASS: {len(term)} CAN termination resistors detected.")
     elif protocol == "PWM":
         if not rep.pull_downs:
             rep.rx_status = "WARN"

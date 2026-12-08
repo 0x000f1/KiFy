@@ -6,7 +6,8 @@ from types import SimpleNamespace
 from kify.config import KifyConfig
 from kify.engine import VerificationEngine
 from kify.models import (
-    BoardModel, Component, CopperZone, Pin, load_project_db, save_project_db,
+    BoardModel, Component, CopperZone, Pin, TrackSegment, load_project_db,
+    save_project_db,
 )
 from kify.physics import run_physics_simulation
 from kify.signal_sim import (
@@ -166,6 +167,112 @@ class SimulationTests(unittest.TestCase):
 
         self.assertEqual(report.rx_status, "FAIL")
         self.assertIn("outside", report.diagnostics[0])
+
+    def test_i2c_rise_time_uses_configured_bus_capacitance_and_limit(self):
+        cfg = KifyConfig(i2c_bus_capacitance_pf=100.0, i2c_max_rise_time_ns=300.0)
+        board = BoardModel(
+            file_path="",
+            rail_voltages={"+3.3V": 3.3},
+            components={
+                "R1": Component(
+                    ref="R1",
+                    value="4k7",
+                    footprint="Resistor_SMD:R_0603",
+                    layer="F.Cu",
+                    x=0.0,
+                    y=0.0,
+                    category="resistor",
+                    resistance_ohm=4700.0,
+                    pins=[
+                        Pin("1", "", "passive", "/I2C_SDA"),
+                        Pin("2", "", "passive", "+3.3V"),
+                    ],
+                )
+            },
+        )
+
+        report = simulate_signal_packet(board, cfg, "I2C", "test")
+
+        self.assertEqual(report.rx_status, "WARN")
+        self.assertTrue(any("Estimated rise time @100pF = 1034 ns" in line for line in report.diagnostics))
+
+    def test_uart_requires_both_directions_at_a_connector(self):
+        cfg = KifyConfig()
+        board = BoardModel(
+            file_path="",
+            components={
+                "J1": Component(
+                    ref="J1",
+                    value="UART",
+                    footprint="Connector",
+                    layer="F.Cu",
+                    x=0.0,
+                    y=0.0,
+                    category="connector",
+                    pins=[
+                        Pin("1", "TX", "passive", "/UART_TX"),
+                        Pin("2", "RX", "passive", "/UART_RX"),
+                    ],
+                )
+            },
+        )
+
+        report = simulate_signal_packet(board, cfg, "UART", "test")
+
+        self.assertEqual(report.rx_status, "PASS")
+        self.assertTrue(any("Connector exposes both UART directions" in line for line in report.diagnostics))
+
+    def test_can_termination_must_bridge_can_nets(self):
+        cfg = KifyConfig()
+        resistor = Component(
+            ref="R1",
+            value="120",
+            footprint="Resistor_SMD:R_0603",
+            layer="F.Cu",
+            x=0.0,
+            y=0.0,
+            category="resistor",
+            resistance_ohm=120.0,
+            pins=[
+                Pin("1", "", "passive", "CAN_H"),
+                Pin("2", "", "passive", "GND"),
+            ],
+        )
+        board = BoardModel(file_path="", components={"R1": resistor})
+
+        report = simulate_signal_packet(board, cfg, "CAN", "test")
+
+        self.assertEqual(report.rx_status, "WARN")
+        self.assertTrue(any("across two CAN-class nets" in line for line in report.diagnostics))
+
+    def test_can_route_length_skew_is_checked(self):
+        cfg = KifyConfig(can_max_length_skew_mm=5.0)
+        board = BoardModel(
+            file_path="",
+            components={
+                "U1": Component(
+                    ref="U1",
+                    value="CAN",
+                    footprint="Package",
+                    layer="F.Cu",
+                    x=0.0,
+                    y=0.0,
+                    pins=[
+                        Pin("1", "", "passive", "CAN_H"),
+                        Pin("2", "", "passive", "CAN_L"),
+                    ],
+                )
+            },
+            tracks=[
+                TrackSegment("CAN_H", "F.Cu", 0.2, (0.0, 0.0), (20.0, 0.0), length_mm=20.0),
+                TrackSegment("CAN_L", "F.Cu", 0.2, (0.0, 1.0), (28.0, 1.0), length_mm=28.0),
+            ],
+        )
+
+        check = VerificationEngine(board, SimpleNamespace(), cfg).check_can_routing()[0]
+
+        self.assertEqual(check.severity, "WARN")
+        self.assertEqual(check.measured, "8.00 mm")
 
     def test_overvoltage_screens_capacitor_breakdown(self):
         cfg = KifyConfig(sim_vin_v=100.0, sim_iload_a=10.0)

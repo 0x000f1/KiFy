@@ -195,6 +195,9 @@ class SettingsDialog(QDialog):
         self.z0_target = self._dspin(20.0, 120.0, cfg.target_impedance_ohm)
         self.thm_warn = self._dspin(35.0, 120.0, cfg.thermal_warn_c)
         self.thm_fail = self._dspin(45.0, 150.0, cfg.thermal_fail_c)
+        self.i2c_bus_cap = self._dspin(1.0, 1000.0, cfg.i2c_bus_capacitance_pf)
+        self.i2c_rise_limit = self._dspin(100.0, 5000.0, cfg.i2c_max_rise_time_ns)
+        self.can_length_skew = self._dspin(0.1, 100.0, cfg.can_max_length_skew_mm)
 
         f_r.addRow("Capacitor Derating PASS (x rail):", self.der_pass)
         f_r.addRow("Capacitor Derating WARN (x rail):", self.der_warn)
@@ -205,6 +208,9 @@ class SettingsDialog(QDialog):
         f_r.addRow("Target Single-Ended Impedance Z₀ (Ω):", self.z0_target)
         f_r.addRow("Thermal Hotspot WARN (°C):", self.thm_warn)
         f_r.addRow("Thermal Hotspot FAIL (°C):", self.thm_fail)
+        f_r.addRow("I²C Bus Capacitance Estimate (pF):", self.i2c_bus_cap)
+        f_r.addRow("I²C Maximum Rise Time (ns):", self.i2c_rise_limit)
+        f_r.addRow("CAN Maximum Length Skew (mm):", self.can_length_skew)
         tabs.addTab(t_rules, "Verification Rules")
 
         # --- Tab 3: Physics & Thermal Simulation ---
@@ -273,6 +279,9 @@ class SettingsDialog(QDialog):
         self.cfg.target_impedance_ohm = self.z0_target.value()
         self.cfg.thermal_warn_c = self.thm_warn.value()
         self.cfg.thermal_fail_c = self.thm_fail.value()
+        self.cfg.i2c_bus_capacitance_pf = self.i2c_bus_cap.value()
+        self.cfg.i2c_max_rise_time_ns = self.i2c_rise_limit.value()
+        self.cfg.can_max_length_skew_mm = self.can_length_skew.value()
 
         self.cfg.ambient_temp_c = self.tamb.value()
         self.cfg.copper_spreading_factor = self.spread.value()

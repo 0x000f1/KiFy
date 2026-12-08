@@ -8,6 +8,7 @@ from .datasheet_db import DatasheetDB
 from .models import BoardModel, CheckResult, Component
 from .netlist import compare_board_netlist
 from .physics import safe_eval_formula
+from .signal_sim import classify_net, uart_net_directions
 
 
 class VerificationEngine:
@@ -21,6 +22,8 @@ class VerificationEngine:
         res.extend(self.check_tvs_vs_abs_max())
         res.extend(self.check_decoupling_distance())
         res.extend(self.check_i2c_pullups())
+        res.extend(self.check_uart_connectors())
+        res.extend(self.check_can_routing())
         res.extend(self.check_trace_ampacity())
         res.extend(self.check_thermal_hotspots())
         res.extend(self.check_component_junction_limits())
@@ -137,17 +140,98 @@ class VerificationEngine:
 
     def check_i2c_pullups(self) -> List[CheckResult]:
         out: List[CheckResult] = []
-        i2c_nets = {p.net for c in self.board.components.values() for p in c.pins if "I2C_" in p.net.upper()}
+        i2c_nets = {
+            p.net for c in self.board.components.values() for p in c.pins
+            if p.net and classify_net(p.net, self.board, self.cfg) == "I2C"
+        }
         for net in sorted(i2c_nets):
             pu = [r for r in self._on_net(net) if r.category == "resistor" and r.resistance_ohm is not None and any(p.net in self.board.rail_voltages for p in r.pins)]
             if not pu:
                 out.append(CheckResult("BUS-I2C-01", "FAIL", net, f"I2C pull-up on {net}", "Missing", "1.5k..10k", "No pull-up resistor found."))
             else:
-                r = pu[0]
-                ok = self.cfg.i2c_pullup_min_ohm <= r.resistance_ohm <= self.cfg.i2c_pullup_max_ohm
-                out.append(CheckResult("BUS-I2C-01", "PASS" if ok else "WARN", f"{net} ({r.ref})", f"I2C pull-up on {net}",
-                    f"{r.resistance_ohm/1000:.2f} kΩ", f"{self.cfg.i2c_pullup_min_ohm/1000:.1f}..{self.cfg.i2c_pullup_max_ohm/1000:.1f} kΩ", f"Pull-up {r.ref} verified."))
+                valid = [
+                    r for r in pu
+                    if self.cfg.i2c_pullup_min_ohm <= r.resistance_ohm <= self.cfg.i2c_pullup_max_ohm
+                ]
+                if not valid:
+                    out.append(CheckResult(
+                        "BUS-I2C-01", "WARN", net, f"I2C pull-up on {net}",
+                        ", ".join(f"{r.resistance_ohm / 1000:.2f} kΩ" for r in pu),
+                        f"{self.cfg.i2c_pullup_min_ohm/1000:.1f}..{self.cfg.i2c_pullup_max_ohm/1000:.1f} kΩ",
+                        "Pull-up resistor values are outside the configured range.",
+                    ))
+                    continue
+                r_eq = 1.0 / sum(1.0 / r.resistance_ohm for r in valid)
+                tr_ns = 2.2 * r_eq * self.cfg.i2c_bus_capacitance_pf * 1e-3
+                rise_severity = "PASS" if tr_ns <= self.cfg.i2c_max_rise_time_ns else "WARN"
+                out.append(CheckResult(
+                    "BUS-I2C-01", "PASS", f"{net} ({', '.join(r.ref for r in valid)})",
+                    f"I2C pull-up on {net}", f"{r_eq / 1000:.2f} kΩ",
+                    f"{self.cfg.i2c_pullup_min_ohm/1000:.1f}..{self.cfg.i2c_pullup_max_ohm/1000:.1f} kΩ",
+                    "Equivalent resistance of in-range pull-ups.",
+                ))
+                out.append(CheckResult(
+                    "BUS-I2C-02", rise_severity, net, f"I2C estimated rise time on {net}",
+                    f"{tr_ns:.0f} ns", f"<= {self.cfg.i2c_max_rise_time_ns:.0f} ns",
+                    f"RC estimate at {self.cfg.i2c_bus_capacitance_pf:.0f} pF bus capacitance.",
+                ))
         return out
+
+    def check_uart_connectors(self) -> List[CheckResult]:
+        nets = {
+            pin.net for comp in self.board.components.values() for pin in comp.pins
+            if pin.net and classify_net(pin.net, self.board, self.cfg) == "UART"
+        }
+        out = []
+        if not nets:
+            return out
+        for connector in (c for c in self.board.components.values() if c.category == "connector"):
+            connector_nets = {p.net for p in connector.pins if p.net in nets}
+            if not connector_nets:
+                continue
+            directions_by_net = {net: uart_net_directions(net) for net in connector_nets}
+            directions = set().union(*directions_by_net.values())
+            has_tx = "TX" in directions
+            has_rx = "RX" in directions
+            shorted = any(len(net_directions) > 1 for net_directions in directions_by_net.values())
+            severity = "FAIL" if shorted else ("PASS" if has_tx and has_rx else "WARN")
+            out.append(CheckResult(
+                "BUS-UART-01", severity, connector.ref,
+                "UART connector TX/RX availability",
+                "TX and RX shorted" if shorted else f"{'TX' if has_tx else '-'} / {'RX' if has_rx else '-'}",
+                "TX and RX",
+                "Check the external TX-to-RX crossover at the peer.",
+            ))
+        return out
+
+    def check_can_routing(self) -> List[CheckResult]:
+        can_nets = {
+            pin.net for comp in self.board.components.values() for pin in comp.pins
+            if pin.net and classify_net(pin.net, self.board, self.cfg) == "CAN"
+        }
+        tokens = {net: set(net.upper().replace("-", "_").split("_")) for net in can_nets}
+        high = sorted(net for net, parts in tokens.items() if "H" in parts or "CANH" in parts)
+        low = sorted(net for net, parts in tokens.items() if "L" in parts or "CANL" in parts)
+        if not high or not low:
+            return []
+        lengths = {
+            net: sum(track.length_mm for track in self.board.tracks if track.net == net)
+            for net in (high[0], low[0])
+        }
+        if not all(lengths.values()):
+            return [CheckResult(
+                "BUS-CAN-02", "WARN", f"{high[0]} / {low[0]}",
+                "CAN differential route length skew", "Unavailable",
+                "Routed lengths required",
+                "One or both CAN nets have no routed track segments.",
+            )]
+        skew = abs(lengths[high[0]] - lengths[low[0]])
+        return [CheckResult(
+            "BUS-CAN-02", "PASS" if skew <= self.cfg.can_max_length_skew_mm else "WARN",
+            f"{high[0]} / {low[0]}", "CAN differential route length skew",
+            f"{skew:.2f} mm", f"<= {self.cfg.can_max_length_skew_mm:.2f} mm",
+            f"Approximate net lengths: {lengths[high[0]]:.1f} mm and {lengths[low[0]]:.1f} mm.",
+        )]
 
     def check_trace_ampacity(self) -> List[CheckResult]:
         out: List[CheckResult] = []

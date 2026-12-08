@@ -45,6 +45,9 @@ class KifyConfig:
     decoupling_default_max_mm: float = 6.0
     i2c_pullup_min_ohm: float = 1500.0
     i2c_pullup_max_ohm: float = 10000.0
+    i2c_bus_capacitance_pf: float = 30.0
+    i2c_max_rise_time_ns: float = 1000.0
+    can_max_length_skew_mm: float = 5.0
     ampacity_delta_t_c: float = 10.0
     min_signal_ampacity_a: float = 0.30
     target_impedance_ohm: float = 50.0
