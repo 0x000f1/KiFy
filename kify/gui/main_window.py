@@ -1,8 +1,9 @@
+import json
 from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
+    QAbstractItemView, QCheckBox, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPushButton, QSlider, QStatusBar, QTableWidget, QTableWidgetItem,
     QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
@@ -20,6 +21,7 @@ from ..netlist import (
     load_schematic_netlist,
 )
 from ..physics import run_physics_simulation, scaled_comp_power
+from ..profiles import SimulationProfileStore, compare_profiles
 from ..spice import run_ngspice_simulation
 from ..signal_sim import (
     StressEvent,
@@ -46,6 +48,7 @@ class MainWindow(QMainWindow):
         self.stress_events: list[StressEvent] = []
         self.schematic_netlist: SchematicNetlist | None = None
         self.layer_checks: dict[str, QCheckBox] = {}
+        self.profile_store: SimulationProfileStore | None = None
 
         self.setWindowTitle("KiFy v0.3 — KiCad Multi-Layer Verifier, Impedance & Thermal Studio")
         self.resize(1500, 880)
@@ -232,6 +235,37 @@ class MainWindow(QMainWindow):
         self.spice_output.setPlaceholderText("Choose a KiCad schematic or SPICE netlist to run an operating-point simulation.")
         v_spice.addWidget(self.spice_output, 1)
         self.tabs.addTab(w_spice, "8. ngspice")
+
+        w_profiles = QWidget()
+        v_profiles = QVBoxLayout(w_profiles)
+        profile_save_row = QHBoxLayout()
+        self.profile_name = QLineEdit()
+        self.profile_name.setPlaceholderText("Profile name (e.g. 5V rail, 10h)")
+        profile_save_row.addWidget(self.profile_name, 1)
+        self.profile_save_btn = QPushButton("Save Current Conditions")
+        self.profile_save_btn.clicked.connect(self._save_simulation_profile)
+        profile_save_row.addWidget(self.profile_save_btn)
+        v_profiles.addLayout(profile_save_row)
+        self.profile_list = QListWidget()
+        self.profile_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.profile_list.itemClicked.connect(lambda item: self.profile_name.setText(item.text()))
+        v_profiles.addWidget(self.profile_list, 1)
+        profile_actions = QHBoxLayout()
+        self.profile_load_btn = QPushButton("Load Selected")
+        self.profile_load_btn.clicked.connect(self._load_simulation_profile)
+        self.profile_compare_btn = QPushButton("Compare Selected (2+)")
+        self.profile_compare_btn.clicked.connect(self._compare_simulation_profiles)
+        profile_actions.addWidget(self.profile_load_btn)
+        profile_actions.addWidget(self.profile_compare_btn)
+        v_profiles.addLayout(profile_actions)
+        self.profile_report = QTextEdit()
+        self.profile_report.setReadOnly(True)
+        self.profile_report.setPlaceholderText(
+            "Compare saved operating points, thermal peaks, verification counts, and first estimated stress events."
+        )
+        v_profiles.addWidget(self.profile_report, 1)
+        self.tabs.addTab(w_profiles, "9. Simulation Profiles")
+        self._set_profile_controls_enabled(False)
 
         # --- Right Dock 1: Authentic KiCad Appearance Panel ---
         dock_app = QDockWidget("Appearance (KiCad)", self)
@@ -588,6 +622,10 @@ class MainWindow(QMainWindow):
             self.netlist_power_view.clear()
             self.netlist_diff_table.setRowCount(0)
             loaded_db = load_project_db(self.board, self.cfg)
+            self.profile_store = SimulationProfileStore(
+                Path(path).with_suffix(".kify-profiles.json")
+            )
+            self._populate_simulation_profiles()
             self._rebuild_layer_panel()
             self._populate_objects()
             self._populate_nets()
@@ -604,6 +642,70 @@ class MainWindow(QMainWindow):
             return
         p = save_project_db(self.board, self.cfg, self.results)
         self.status.showMessage(f"Saved local project database: {p}", 5000)
+
+    def _set_profile_controls_enabled(self, enabled: bool):
+        self.profile_name.setEnabled(enabled)
+        self.profile_list.setEnabled(enabled)
+        self.profile_save_btn.setEnabled(enabled)
+        self.profile_load_btn.setEnabled(enabled)
+        self.profile_compare_btn.setEnabled(enabled)
+
+    def _populate_simulation_profiles(self):
+        self.profile_list.clear()
+        if not self.profile_store:
+            self._set_profile_controls_enabled(False)
+            return
+        try:
+            self.profile_list.addItems(self.profile_store.names())
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Profile Error", str(exc))
+            self._set_profile_controls_enabled(False)
+            return
+        self._set_profile_controls_enabled(True)
+
+    def _save_simulation_profile(self):
+        if not self.profile_store:
+            return
+        try:
+            self.profile_store.save(self.profile_name.text(), self.cfg)
+            self._populate_simulation_profiles()
+            self.status.showMessage(f"Saved simulation profile: {self.profile_name.text().strip()}", 5000)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Profile Error", str(exc))
+
+    def _load_simulation_profile(self):
+        if not self.profile_store or not self.profile_list.currentItem():
+            return
+        name = self.profile_list.currentItem().text()
+        try:
+            self.profile_store.apply(name, self.cfg)
+            self.cfg.save(self.config_path)
+            self.run_all()
+            self.save_sidecar()
+            self.status.showMessage(f"Loaded simulation profile: {name}", 5000)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Profile Error", str(exc))
+
+    def _compare_simulation_profiles(self):
+        if not self.profile_store or not self.board:
+            return
+        names = [item.text() for item in self.profile_list.selectedItems()]
+        if len(names) < 2:
+            QMessageBox.information(self, "Compare Profiles", "Select at least two profiles to compare.")
+            return
+        try:
+            comparisons = compare_profiles(self.board, self.db, self.cfg, self.profile_store, names)
+            self.profile_report.setPlainText("\n\n".join(
+                f"{item.name}\n"
+                f"  Operating point: {item.vin_v:.2f} V, {item.load_a:.2f} A, "
+                f"{item.duration_min / 60.0:.2f} h\n"
+                f"  Board peak: {item.max_temp_c:.1f} °C ({item.hotspot_component})\n"
+                f"  Verification: {item.fail_count} FAIL, {item.warn_count} WARN\n"
+                f"  First estimated stress event: {item.first_stress_event}"
+                for item in comparisons
+            ))
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Profile Comparison Error", str(exc))
 
     def run_all(self):
         if not self.board:
