@@ -6,6 +6,7 @@ from typing import Dict, List
 from .config import KifyConfig
 from .datasheet_db import DatasheetDB
 from .models import BoardModel, CheckResult, Component
+from .netlist import compare_board_netlist
 from .physics import safe_eval_formula
 
 
@@ -22,7 +23,23 @@ class VerificationEngine:
         res.extend(self.check_i2c_pullups())
         res.extend(self.check_trace_ampacity())
         res.extend(self.check_thermal_hotspots())
+        res.extend(self.check_schematic_netlist())
         return res
+
+    def check_schematic_netlist(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        for diff in compare_board_netlist(self.board):
+            severity = "FAIL" if diff.status == "MISMATCH" else "WARN"
+            out.append(CheckResult(
+                "NET-001",
+                severity,
+                f"{diff.ref}.{diff.pin}",
+                f"Schematic / PCB connectivity ({diff.status})",
+                diff.pcb_net or "Not connected",
+                diff.schematic_net or "Not connected",
+                f"Imported from {Path(self.board.schematic_netlist_source).name}.",
+            ))
+        return out
 
     def _on_net(self, net: str) -> List[Component]:
         return [c for c in self.board.components.values() if any(p.net == net for p in c.pins)]

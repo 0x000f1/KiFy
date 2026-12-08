@@ -13,6 +13,12 @@ from ..datasheet_db import DatasheetDB
 from ..engine import VerificationEngine, export_report_csv, export_report_markdown
 from ..kicad_parser import parse_kicad_pcb
 from ..models import BoardModel, CheckResult, Component, load_project_db, save_project_db
+from ..netlist import (
+    SchematicNetlist,
+    apply_schematic_netlist,
+    compare_board_netlist,
+    load_schematic_netlist,
+)
 from ..physics import run_physics_simulation, scaled_comp_power
 from ..signal_sim import (
     StressEvent,
@@ -37,6 +43,7 @@ class MainWindow(QMainWindow):
         self.board: BoardModel | None = None
         self.results: list[CheckResult] = []
         self.stress_events: list[StressEvent] = []
+        self.schematic_netlist: SchematicNetlist | None = None
         self.layer_checks: dict[str, QCheckBox] = {}
 
         self.setWindowTitle("KiFy v0.3 — KiCad Multi-Layer Verifier, Impedance & Thermal Studio")
@@ -52,6 +59,9 @@ class MainWindow(QMainWindow):
         a_save = QAction("Save Sidecar KiFy.json", self); a_save.setShortcut("Ctrl+S"); a_save.triggered.connect(self.save_sidecar)
         a_cfg = QAction("Settings...", self); a_cfg.setShortcut("Ctrl+,"); a_cfg.triggered.connect(self.open_settings)
         m_file.addActions([a_open, a_save, a_cfg])
+        a_netlist = QAction("Import Schematic Netlist...", self)
+        a_netlist.triggered.connect(self.import_schematic_netlist)
+        m_file.addAction(a_netlist)
 
         m_exp = mb.addMenu("&Export")
         for label, fn in (
@@ -180,6 +190,30 @@ class MainWindow(QMainWindow):
             "current and thermal events are independent conditions."
         ))
         self.tabs.addTab(w_signal, "6. Signal & Failure Analysis")
+
+        w_netlist = QWidget()
+        v_netlist = QVBoxLayout(w_netlist)
+        netlist_controls = QHBoxLayout()
+        b_netlist = QPushButton("Import KiCad Schematic / XML Netlist")
+        b_netlist.clicked.connect(self.import_schematic_netlist)
+        netlist_controls.addWidget(b_netlist)
+        self.netlist_source_label = QLabel("No schematic netlist imported")
+        netlist_controls.addWidget(self.netlist_source_label, 1)
+        v_netlist.addLayout(netlist_controls)
+        self.netlist_power_view = QTextEdit()
+        self.netlist_power_view.setReadOnly(True)
+        self.netlist_power_view.setPlaceholderText(
+            "Import a KiCad schematic or XML netlist to compare schematic pins with PCB pads "
+            "and inspect configured power-net loads."
+        )
+        v_netlist.addWidget(self.netlist_power_view, 1)
+        self.netlist_diff_table = QTableWidget(0, 5)
+        self.netlist_diff_table.setHorizontalHeaderLabels(
+            ["Status", "Reference / Pin", "Schematic Net", "PCB Net", "Details"]
+        )
+        self.netlist_diff_table.setAlternatingRowColors(True)
+        v_netlist.addWidget(self.netlist_diff_table, 1)
+        self.tabs.addTab(w_netlist, "7. Schematic Netlist")
 
         # --- Right Dock 1: Authentic KiCad Appearance Panel ---
         dock_app = QDockWidget("Appearance (KiCad)", self)
@@ -412,6 +446,70 @@ class MainWindow(QMainWindow):
         self.signal_report.setPlainText(report.summary_text)
         self.status.showMessage(f"Static {report.protocol} check: {report.rx_status}", 5000)
 
+    def import_schematic_netlist(self):
+        if not self.board:
+            QMessageBox.information(self, "Schematic Netlist", "Open a PCB before importing a schematic netlist.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import KiCad Schematic or XML Netlist",
+            "",
+            "KiCad schematic/netlist (*.kicad_sch *.xml *.net)",
+        )
+        if not path:
+            return
+        try:
+            netlist = load_schematic_netlist(Path(path))
+            apply_schematic_netlist(self.board, netlist, self.cfg)
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.critical(self, "Netlist Import Failed", str(exc))
+            return
+        self.schematic_netlist = netlist
+        self.netlist_source_label.setText(Path(netlist.source).name)
+        self._populate_netlist_report()
+        self._populate_nets()
+        self.run_all()
+        self.save_sidecar()
+
+    def _populate_netlist_report(self):
+        if not self.board or not self.schematic_netlist:
+            return
+        differences = compare_board_netlist(self.board)
+        rails = []
+        for net in sorted(self.board.power_nets | set(self.board.rail_voltages)):
+            voltage = self.board.rail_voltages.get(net)
+            current = simulated_net_current_a(net, self.board, self.cfg)
+            members = sorted({
+                ref for ref, comp in self.board.components.items()
+                if any(pin.net == net for pin in comp.pins)
+            })
+            voltage_text = f"{voltage:.2f} V" if voltage is not None else "voltage unknown"
+            rails.append(
+                f"{net}: {voltage_text}, configured current≈{current:.2f} A, "
+                f"PCB loads: {', '.join(members) or 'none'}"
+            )
+        self.netlist_power_view.setPlainText(
+            f"Imported: {self.schematic_netlist.source}\n"
+            f"Schematic nets: {len(self.schematic_netlist.nets)} | "
+            f"PCB/netlist pin differences: {len(differences)}\n\n"
+            "Power-net connectivity summary (configured currents; not a circuit solver):\n"
+            + ("\n".join(rails) if rails else "No power nets identified.")
+        )
+        self.netlist_diff_table.setRowCount(len(differences))
+        for row, diff in enumerate(differences):
+            values = [
+                diff.status,
+                f"{diff.ref}.{diff.pin}",
+                diff.schematic_net or "Not connected",
+                diff.pcb_net or "Not connected",
+                "Check schematic and PCB synchronization",
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.netlist_diff_table.setItem(row, col, item)
+        self.netlist_diff_table.resizeColumnsToContents()
+
     def load_pcb(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open KiCad PCB", "", "KiCad PCB (*.kicad_pcb)")
         if not path:
@@ -419,6 +517,10 @@ class MainWindow(QMainWindow):
         try:
             self.board = parse_kicad_pcb(Path(path), self.db, self.cfg)
             self.board_2d.packet_nets.clear()
+            self.schematic_netlist = None
+            self.netlist_source_label.setText("No schematic netlist imported")
+            self.netlist_power_view.clear()
+            self.netlist_diff_table.setRowCount(0)
             loaded_db = load_project_db(self.board, self.cfg)
             self._rebuild_layer_panel()
             self._populate_objects()
@@ -450,6 +552,8 @@ class MainWindow(QMainWindow):
         self.board_2d.refresh_overlays()
         self.board_3d.update()
         self.sim_tab.refresh(self.board)
+        if self.schematic_netlist:
+            self._populate_netlist_report()
         self.stress_table.setRowCount(len(self.stress_events))
         for row, event in enumerate(self.stress_events):
             values = [str(event.rank), event.ref, event.severity, event.reason]
