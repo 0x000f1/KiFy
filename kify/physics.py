@@ -3,9 +3,21 @@ from typing import Dict, List, Tuple
 
 from .config import KifyConfig
 from .models import BoardModel, ThermalResult
+from .signal_sim import simulated_net_current_a
 
 CU_RESISTIVITY_OHM_MM = 1.68e-5
 _SAFE_MATH = {"sqrt": math.sqrt, "log": math.log, "log10": math.log10, "pi": math.pi, "abs": abs, "min": min, "max": max}
+
+
+def _point_in_polygon(x: float, y: float, points: List[Tuple[float, float]]) -> bool:
+    inside = False
+    j = len(points) - 1
+    for i, (xi, yi) in enumerate(points):
+        xj, yj = points[j]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
 
 
 def safe_eval_formula(expr: str, env: dict, fallback: float) -> float:
@@ -49,6 +61,14 @@ def calc_ipc_ampacity(w_mm: float, t_mm: float, is_outer: bool, delta_t_c: float
     return safe_eval_formula(cfg.formula_ipc_ampacity, {"k": k, "dT": dT, "area_sqmil": area_sqmil}, default_i)
 
 
+def transient_thermal_factor(duration_min: float) -> float:
+    """First-order thermal rise (tau ~ 6 min) + mild long-term enclosure soak up to 10 h."""
+    t = max(0.5, duration_min)
+    rise = 1.0 - math.exp(-t / 6.0)
+    soak = 1.0 + 0.08 * min(1.0, max(0.0, (t - 30.0) / 570.0))
+    return rise * soak
+
+
 def scaled_comp_power(comp, vin_v: float, iload_a: float) -> float:
     base_p = comp.power_dissipation_w
     cat = comp.category
@@ -57,9 +77,16 @@ def scaled_comp_power(comp, vin_v: float, iload_a: float) -> float:
     if cat == "mosfet":
         return (iload_a ** 2) * 0.0085 + 0.0012 * vin_v * iload_a
     if cat == "buck_regulator":
-        return base_p * (0.65 + 0.35 * (vin_v / 24.0))
+        return base_p * (0.35 + 0.65 * (vin_v / 24.0)) * (0.5 + 0.5 * (iload_a / 5.0))
     if cat == "schottky_diode":
         return base_p * (iload_a / 5.0)
+    if cat == "tvs_diode" and vin_v >= 28.9:
+        return min(35.0, (vin_v - 28.5) * 1.8)
+    if cat == "resistor" and comp.resistance_ohm and comp.resistance_ohm >= 100.0:
+        nets = {p.net for p in comp.pins if p.net}
+        if any("V_IN_MAIN" in n or "V_PROTECTED" in n for n in nets):
+            v_drop = max(0.0, vin_v - 2.7)
+            return (v_drop ** 2) / comp.resistance_ohm
     return base_p
 
 
@@ -78,20 +105,69 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
         tr.resistance_mohm = (CU_RESISTIVITY_OHM_MM * tr.length_mm / area_mm2) * 1000.0
         tr.max_current_a = calc_ipc_ampacity(tr.width_mm, t_mm, not is_strip, cfg.ampacity_delta_t_c, cfg)
 
-        sim_i = iload if ("V_IN_MAIN" in tr.net or "V_PROTECTED" in tr.net or tr.net == "GND") else cfg.rail_currents_a.get(tr.net, 0.05)
-        if tr.width_mm < 0.35 and sim_i > 0.5:
-            sim_i = min(sim_i * 0.25, tr.max_current_a * 0.9)
+        sim_i = simulated_net_current_a(tr.net, board, cfg)
         tr.sim_current_a = sim_i
         tr.current_density_a_mm2 = sim_i / area_mm2
-        tr.temp_rise_c = min(95.0, ((sim_i / max(0.05, tr.max_current_a)) ** 2) * cfg.ampacity_delta_t_c)
+        tr.temp_rise_c = min(140.0, ((sim_i / max(0.05, tr.max_current_a)) ** 2) * cfg.ampacity_delta_t_c)
 
+    # 2D Multi-Layer Copper-Weighted Finite-Difference Thermal Solver
     res = max(24, min(96, cfg.thermal_grid_res))
     out = board.outline
     nx = res
     ny = max(16, int(res * (out.height / out.width)))
     dx, dy = out.width / nx, out.height / ny
+
     power_grid = [[0.0 for _ in range(nx)] for _ in range(ny)]
+    cu_weight = [[1.0 for _ in range(nx)] for _ in range(ny)]
+    zone_layers = set()
     total_power_w = 0.0
+
+    for z in board.zones:
+        if len(z.points) < 3 or z.layer not in board.copper_layers:
+            continue
+        zone_layers.add(z.layer)
+        t_rel = board.copper_thickness_mm.get(z.layer, 0.035) / 0.035
+        xs, ys = [pt[0] for pt in z.points], [pt[1] for pt in z.points]
+        gx0 = max(0, min(nx - 1, int((min(xs) - out.min_x) / dx)))
+        gx1 = max(0, min(nx - 1, int((max(xs) - out.min_x) / dx)))
+        gy0 = max(0, min(ny - 1, int((min(ys) - out.min_y) / dy)))
+        gy1 = max(0, min(ny - 1, int((max(ys) - out.min_y) / dy)))
+        area_mm2 = abs(sum(
+            z.points[i][0] * z.points[(i + 1) % len(z.points)][1]
+            - z.points[(i + 1) % len(z.points)][0] * z.points[i][1]
+            for i in range(len(z.points))
+        )) / 2.0
+        if area_mm2 <= 1e-6:
+            continue
+        boost = 0.45 * t_rel if (gx1 - gx0) * (gy1 - gy0) > 12 else 0.20 * t_rel
+        zone_cells = []
+        for gy in range(gy0, gy1 + 1):
+            row = cu_weight[gy]
+            for gx in range(gx0, gx1 + 1):
+                wx, wy = out.min_x + (gx + 0.5) * dx, out.min_y + (gy + 0.5) * dy
+                if _point_in_polygon(wx, wy, z.points):
+                    row[gx] = min(3.8, row[gx] + boost)
+                    zone_cells.append((gx, gy))
+        if zone_cells:
+            path_mm = max(max(xs) - min(xs), max(ys) - min(ys), 0.1)
+            thickness_mm = max(0.01, board.copper_thickness_mm.get(z.layer, 0.035))
+            resistance_ohm = CU_RESISTIVITY_OHM_MM * path_mm**2 / max(1e-6, thickness_mm * area_mm2)
+            zone_current = simulated_net_current_a(z.net, board, cfg)
+            zone_power = zone_current**2 * resistance_ohm
+            total_power_w += zone_power
+            total_cells = len(zone_cells)
+            for gx, gy in zone_cells:
+                power_grid[gy][gx] += zone_power / total_cells
+
+    for tr in board.tracks:
+        p_w = (tr.sim_current_a ** 2) * (tr.resistance_mohm / 1000.0)
+        total_power_w += p_w
+        gx = int((0.5 * (tr.start[0] + tr.end[0]) - out.min_x) / dx)
+        gy = int((0.5 * (tr.start[1] + tr.end[1]) - out.min_y) / dy)
+        if 0 <= gx < nx and 0 <= gy < ny:
+            cu_weight[gy][gx] = min(4.0, cu_weight[gy][gx] + 0.15 * min(2.0, tr.width_mm))
+            if p_w >= 1e-4:
+                power_grid[gy][gx] += p_w
 
     for comp in board.components.values():
         p_w = scaled_comp_power(comp, vin, iload)
@@ -103,43 +179,36 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
         if 0 <= gx < nx and 0 <= gy < ny:
             power_grid[gy][gx] += p_w
 
-    for tr in board.tracks:
-        p_w = (tr.sim_current_a ** 2) * (tr.resistance_mohm / 1000.0)
-        if p_w < 1e-4:
-            continue
-        total_power_w += p_w
-        gx = int((0.5 * (tr.start[0] + tr.end[0]) - out.min_x) / dx)
-        gy = int((0.5 * (tr.start[1] + tr.end[1]) - out.min_y) / dy)
-        if 0 <= gx < nx and 0 <= gy < ny:
-            power_grid[gy][gx] += p_w
-
     t_amb = cfg.ambient_temp_c
     temp = [[t_amb for _ in range(nx)] for _ in range(ny)]
     k_sub_ratio = cfg.effective_k_th() / 0.35
-    spread = max(0.3, cfg.copper_spreading_factor) * (0.65 + 0.35 * k_sub_ratio)
+    base_spread = max(0.3, cfg.copper_spreading_factor) * (0.65 + 0.35 * k_sub_ratio)
     cell_area_m2 = (dx * 1e-3) * (dy * 1e-3)
     h_loss = 20.0 * cell_area_m2 * 2.0 * (1.0 + 0.25 * max(0.0, k_sub_ratio - 1.0))
-    k_cond = 0.042 * spread
 
     for _ in range(85):
         for y in range(ny):
-            row_t, row_p = temp[y], power_grid[y]
+            row_t, row_p, row_cu = temp[y], power_grid[y], cu_weight[y]
             y_up = temp[y - 1] if y > 0 else row_t
             y_dn = temp[y + 1] if y < ny - 1 else row_t
             for x in range(nx):
+                k_loc = 0.028 * base_spread * row_cu[x]
                 t_l = row_t[x - 1] if x > 0 else row_t[x]
                 t_r = row_t[x + 1] if x < nx - 1 else row_t[x]
-                row_t[x] = (k_cond * (t_l + t_r + y_up[x] + y_dn[x]) + h_loss * t_amb + row_p[x]) / (4.0 * k_cond + h_loss)
+                row_t[x] = (k_loc * (t_l + t_r + y_up[x] + y_dn[x]) + h_loss * t_amb + row_p[x]) / (4.0 * k_loc + h_loss)
 
+    # Apply transient runtime factor (1 min .. 10 h)
+    tf = transient_thermal_factor(cfg.sim_duration_min)
     min_t, max_t = 999.0, -999.0
     hot_xy = (out.min_x + out.width / 2, out.min_y + out.height / 2)
     for y in range(ny):
         for x in range(nx):
-            v = temp[y][x]
-            if v < min_t:
-                min_t = v
-            if v > max_t:
-                max_t = v
+            val = t_amb + (temp[y][x] - t_amb) * tf
+            temp[y][x] = val
+            if val < min_t:
+                min_t = val
+            if val > max_t:
+                max_t = val
                 hot_xy = (out.min_x + (x + 0.5) * dx, out.min_y + (y + 0.5) * dy)
 
     comp_temps = {
@@ -152,24 +221,24 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
     t_top = board.copper_thickness_mm.get("F.Cu", 0.035)
     z0_s = calc_track_impedance_ohm(0.25, t_top, h_top, er_eff, False, cfg)
     i_s = calc_ipc_ampacity(0.25, t_top, True, cfg.ampacity_delta_t_c, cfg)
+    dur_str = f"{cfg.sim_duration_min/60:.1f} h" if cfg.sim_duration_min >= 60 else f"{cfg.sim_duration_min:.0f} min"
     board.proofs = [
         ("1. Microstrip Impedance (IPC-2141)", f"Z0 = {cfg.formula_z0_microstrip}",
          f"{cfg.substrate} (er={er_eff:.2f}), F.Cu t={t_top*1000:.1f}um, h={h_top:.4f}mm -> w=0.25mm: Z0={z0_s:.1f} Ohm"),
         ("2. Trace Ampacity (IPC-2152 / 2221)", f"I_max = {cfg.formula_ipc_ampacity}",
          f"k_outer=0.048, k_inner=0.024, dT={cfg.ampacity_delta_t_c:.1f}C -> 0.25mm F.Cu: I_max={i_s:.2f} A"),
-        ("3. Track Resistance & Joule Heating", "R = rho * L / (w * t),  P = I^2 * R",
-         f"rho_Cu=1.68e-8 Ohm*m | Total dissipation @ Vin={vin:.1f}V, Iload={iload:.1f}A: P_total={total_power_w:.2f} W"),
-        ("4. 2D Steady-State Heat Equation", "k_eff * Lap(T) - 2*h*(T - T_amb) + q_v = 0",
-         f"k_th={cfg.effective_k_th():.2f} W/mK, T_amb={t_amb:.1f}C -> T_min={min_t:.1f}C, T_max={max_t:.1f}C at ({hot_xy[0]:.1f}, {hot_xy[1]:.1f}) mm"),
-        ("5. Buck Feedback Divider", f"V_out = {cfg.formula_fb_vout}",
+        ("3. Multi-Layer Copper Transient Heat Eq.", "T(t) = T_amb + ΔT_ss · (1 - exp(-t/τ))",
+         f"Zones on {sorted(zone_layers)} | Vin={vin:.1f}V, Iload={iload:.1f}A, t={dur_str} (factor={tf:.2f}) | P≈{total_power_w:.2f}W -> Tmax≈{max_t:.1f}°C"),
+        ("4. Buck Feedback Divider", f"V_out = {cfg.formula_fb_vout}",
          "Deterministic evaluation against target rail net voltage."),
     ]
 
 
 def compute_thermal_sweep(board: BoardModel, cfg: KifyConfig, currents: List[float]) -> Dict[str, List[float]]:
     t_amb = cfg.ambient_temp_c
+    tf = transient_thermal_factor(cfg.sim_duration_min)
     rth_scale = 1.0 / (0.65 + 0.35 * (cfg.effective_k_th() / 0.35))
-    cands = [c for c in board.components.values() if c.category in ("buck_regulator", "mosfet", "shunt_resistor", "mcu", "schottky_diode")]
+    cands = [c for c in board.components.values() if c.category in ("buck_regulator", "mosfet", "shunt_resistor", "mcu", "schottky_diode", "tvs_diode")]
     cands.sort(key=lambda c: scaled_comp_power(c, cfg.sim_vin_v, cfg.sim_iload_a), reverse=True)
     tracked = cands[:5]
 
@@ -183,8 +252,8 @@ def compute_thermal_sweep(board: BoardModel, cfg: KifyConfig, currents: List[flo
             if board.thermal and c.ref in board.thermal.comp_temps:
                 p_cur = scaled_comp_power(c, cfg.sim_vin_v, cfg.sim_iload_a)
                 if p_cur > 0.05:
-                    rth = max(6.0, (board.thermal.comp_temps[c.ref] - t_amb) / p_cur)
-            t_c = t_amb + p_w * rth
+                    rth = max(6.0, (board.thermal.comp_temps[c.ref] - t_amb) / max(0.1, tf) / p_cur)
+            t_c = t_amb + p_w * rth * tf
             curves[c.ref].append(t_c)
             peak = max(peak, t_c)
         curves["Board Max"].append(peak)

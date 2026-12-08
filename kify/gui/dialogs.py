@@ -207,7 +207,10 @@ class SettingsDialog(QDialog):
         t_rails = QWidget()
         v_rails = QVBoxLayout(t_rails)
         v_rails.addWidget(QLabel("Configure simulated DC load currents (A) per power rail:"))
-        nets = sorted(set(cfg.rail_currents_a.keys()) | (set(board.rail_voltages.keys()) if board else set()))
+        nets = sorted(
+            set(cfg.rail_currents_a)
+            | (set(board.rail_voltages) | board.power_nets if board else set())
+        )
         self.rail_table = QTableWidget(len(nets), 2)
         self.rail_table.setHorizontalHeaderLabels(["Power Rail Net", "Simulated Current (A)"])
         for row, net in enumerate(nets):

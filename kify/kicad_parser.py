@@ -262,6 +262,8 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
                 net_names.add(net)
             pf_n, pt_n = find_child(pad, "pinfunction"), find_child(pad, "pintype")
             pname, ptype = (pf_n[1] if pf_n else ""), (pt_n[1] if pt_n else "passive")
+            if net and ptype in ("power_in", "power_out", "power_flag"):
+                model.power_nets.add(net)
             pat_n, sz_n = find_child(pad, "at"), find_child(pad, "size")
             pdx, pdy = (float(pat_n[1]), float(pat_n[2])) if pat_n else (0.0, 0.0)
             prot = float(pat_n[3]) if pat_n and len(pat_n) >= 4 else frot
@@ -313,10 +315,16 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
         for fpoly in find_children(z, "filled_polygon"):
             ly_n, pts_n = find_child(fpoly, "layer"), find_child(fpoly, "pts")
             if ly_n and pts_n:
-                raw_pts = [(float(p[1]), float(p[2])) for p in find_children(pts_n, "xy") if len(p) >= 3]
+                raw_pts = []
+                for point in find_children(pts_n, "xy"):
+                    if len(point) >= 3:
+                        xy = (float(point[1]), float(point[2]))
+                        if not raw_pts or xy != raw_pts[-1]:
+                            raw_pts.append(xy)
+                if len(raw_pts) > 1 and raw_pts[0] == raw_pts[-1]:
+                    raw_pts.pop()
                 if len(raw_pts) >= 3:
-                    step = max(1, len(raw_pts) // 600)
-                    model.zones.append(CopperZone(net=str(net_val), layer=ly_n[1], points=raw_pts[::step]))
+                    model.zones.append(CopperZone(net=str(net_val), layer=ly_n[1], points=raw_pts))
 
     if edge_xs and edge_ys:
         model.outline = BoardOutline(min(edge_xs), min(edge_ys), max(edge_xs), max(edge_ys), corner_r)

@@ -11,6 +11,8 @@ PCB_SUBSTRATES: Dict[str, Dict[str, float | str]] = {
     "Aluminum IMS (MCPCB)": {"er": 4.2, "k_th": 2.00, "tan_d": 0.015, "max_temp_c": 150.0},
 }
 
+NET_CLASSES = ["AUTO", "POWER_FLAG", "GND", "I2C", "UART", "CAN", "PWM", "TACHO", "USB", "WATCHDOG", "SIGNAL"]
+
 
 @dataclass
 class KifyConfig:
@@ -28,17 +30,14 @@ class KifyConfig:
     zone_opacity: float = 0.28
     heatmap_opacity: float = 0.68
 
-    # PCB Substrate
     substrate: str = "FR-4 Standard (Tg140)"
     custom_er: float = 4.5
     custom_k_th: float = 0.35
 
-    # Editable Deterministic Formulas
     formula_z0_microstrip: str = "(87.0 / sqrt(er + 1.41)) * log((5.98 * h) / (0.8 * w + t))"
     formula_ipc_ampacity: str = "k * (dT ** 0.44) * (area_sqmil ** 0.725)"
     formula_fb_vout: str = "vref * (1.0 + r_top / r_bot)"
 
-    # Verification Rules
     cap_derating_pass: float = 2.0
     cap_derating_warn: float = 1.5
     fb_tolerance_pass_pct: float = 2.0
@@ -52,13 +51,15 @@ class KifyConfig:
     thermal_warn_c: float = 65.0
     thermal_fail_c: float = 85.0
 
-    # Live Simulation Operating Point
+    # Live Operating Point & Runtime (1..100V, 0.1..15A, 1..600 min / 10h)
     sim_vin_v: float = 24.0
     sim_iload_a: float = 5.0
+    sim_duration_min: float = 600.0
     ambient_temp_c: float = 25.0
     copper_spreading_factor: float = 1.0
     thermal_grid_res: int = 56
     anim_speed: float = 1.0
+    net_classes: Dict[str, str] = field(default_factory=dict)
     rail_currents_a: Dict[str, float] = field(default_factory=lambda: {
         "+V_IN_MAIN": 5.0,
         "/Power Input/V_PROTECTED": 5.0,
@@ -77,6 +78,14 @@ class KifyConfig:
         "Edge.Cuts": "#e6d84c",
         "Via": "#c8d1dc",
     })
+
+    @property
+    def default_input_voltage_v(self) -> float:
+        return self.sim_vin_v
+
+    @default_input_voltage_v.setter
+    def default_input_voltage_v(self, val: float) -> None:
+        self.sim_vin_v = val
 
     def effective_er(self) -> float:
         sub = PCB_SUBSTRATES.get(self.substrate)

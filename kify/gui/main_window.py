@@ -8,12 +8,19 @@ from PySide6.QtWidgets import (
     QTabWidget, QTextEdit, QToolBar, QVBoxLayout, QWidget,
 )
 
-from ..config import KifyConfig
+from ..config import KifyConfig, NET_CLASSES
 from ..datasheet_db import DatasheetDB
 from ..engine import VerificationEngine, export_report_csv, export_report_markdown
 from ..kicad_parser import parse_kicad_pcb
 from ..models import BoardModel, CheckResult, Component, load_project_db, save_project_db
 from ..physics import run_physics_simulation, scaled_comp_power
+from ..signal_sim import (
+    StressEvent,
+    analyze_stress_failures,
+    classify_net,
+    simulated_net_current_a,
+    simulate_signal_packet,
+)
 from .board_2d import Board2DWidget
 from .board_3d import Board3DWidget
 from .dialogs import ComponentInspectorDialog, SettingsDialog
@@ -29,6 +36,7 @@ class MainWindow(QMainWindow):
         self.db = DatasheetDB(datasheets_dir)
         self.board: BoardModel | None = None
         self.results: list[CheckResult] = []
+        self.stress_events: list[StressEvent] = []
         self.layer_checks: dict[str, QCheckBox] = {}
 
         self.setWindowTitle("KiFy v0.3 — KiCad Multi-Layer Verifier, Impedance & Thermal Studio")
@@ -140,6 +148,39 @@ class MainWindow(QMainWindow):
         self.res_table.setHorizontalHeaderLabels(["Status", "Rule", "Target", "Check", "Measured", "Expected / Details"])
         self.tabs.addTab(self.res_table, "5. Verification Report")
 
+        w_signal = QWidget()
+        v_signal = QVBoxLayout(w_signal)
+        signal_controls = QHBoxLayout()
+        signal_controls.addWidget(QLabel("Net class test:"))
+        self.signal_protocol_cb = QComboBox()
+        self.signal_protocol_cb.addItems(["I2C", "UART", "CAN", "PWM", "USB", "WATCHDOG"])
+        signal_controls.addWidget(self.signal_protocol_cb)
+        signal_controls.addWidget(QLabel("Sample:"))
+        self.signal_payload = QLineEdit("KiFy-0xA5")
+        signal_controls.addWidget(self.signal_payload, 1)
+        self.signal_run_btn = QPushButton("Run Static Signal Check")
+        self.signal_run_btn.clicked.connect(self._run_signal_test)
+        signal_controls.addWidget(self.signal_run_btn)
+        v_signal.addLayout(signal_controls)
+        v_signal.addWidget(QLabel(
+            "This is a PCB/netlist heuristic (pull-ups, termination, protection and connectivity); "
+            "it does not transmit or electrically receive packets on hardware."
+        ))
+        self.signal_report = QTextEdit()
+        self.signal_report.setReadOnly(True)
+        self.signal_report.setPlaceholderText("Run a protocol check to inspect assigned nets and likely receiver issues.")
+        v_signal.addWidget(self.signal_report, 1)
+        v_signal.addWidget(QLabel("<b>Potential failure screening at the current operating point</b>"))
+        self.stress_table = QTableWidget(0, 4)
+        self.stress_table.setHorizontalHeaderLabels(["Order*", "Component", "Severity", "Estimated trigger"])
+        self.stress_table.setAlternatingRowColors(True)
+        v_signal.addWidget(self.stress_table, 1)
+        v_signal.addWidget(QLabel(
+            "*Approximate screening only. Voltage thresholds are comparable only for voltage-driven failures; "
+            "current and thermal events are independent conditions."
+        ))
+        self.tabs.addTab(w_signal, "6. Signal & Failure Analysis")
+
         # --- Right Dock 1: Authentic KiCad Appearance Panel ---
         dock_app = QDockWidget("Appearance (KiCad)", self)
         app_tabs = QTabWidget()
@@ -152,6 +193,10 @@ class MainWindow(QMainWindow):
         self.chk_flip = QCheckBox("Flip Board (Bottom View)")
         self.chk_flip.toggled.connect(lambda s: (setattr(self.board_2d, "flip_bottom", s), self.board_2d.update()))
         vl.addWidget(self.chk_flip)
+        vl.addWidget(QLabel("Active layer (hover priority):"))
+        self.active_layer_cb = QComboBox()
+        self.active_layer_cb.currentTextChanged.connect(self._set_active_layer)
+        vl.addWidget(self.active_layer_cb)
         vl.addWidget(QLabel("<b>Copper Layers:</b>"))
         self.layer_box = QVBoxLayout(); vl.addLayout(self.layer_box)
         vl.addWidget(QLabel("<b>Board Layers:</b>"))
@@ -178,8 +223,15 @@ class MainWindow(QMainWindow):
         self.net_search.textChanged.connect(self._populate_nets)
         vn.addWidget(self.net_search)
         self.net_list = QListWidget()
-        self.net_list.itemClicked.connect(lambda it: (setattr(self.board_2d, "highlighted_net", None if it.text() == "(None)" else it.text()), self.board_2d.update()))
+        self.net_list.itemClicked.connect(self._select_net)
         vn.addWidget(self.net_list)
+        self.net_class_cb = QComboBox()
+        self.net_class_cb.addItems(NET_CLASSES)
+        vn.addWidget(QLabel("Selected net class:"))
+        vn.addWidget(self.net_class_cb)
+        b_assign_class = QPushButton("Assign Class to Selected Net")
+        b_assign_class.clicked.connect(self._assign_net_class)
+        vn.addWidget(b_assign_class)
         app_tabs.addTab(t_net, "Nets")
 
         dock_app.setWidget(app_tabs)
@@ -210,12 +262,23 @@ class MainWindow(QMainWindow):
             return
         t_c = self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
         p_w = scaled_comp_power(comp, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
+        power_nets = {
+            pin.net for pin in comp.pins
+            if pin.net and classify_net(pin.net, self.board, self.cfg) == "POWER_FLAG"
+        }
+        net_i = max(
+            ((net, simulated_net_current_a(net, self.board, self.cfg)) for net in power_nets),
+            key=lambda item: item[1],
+            default=("signal", 0.02),
+        )
         pins = "\n".join(f"  Pin {p.number:>2s} ({p.name or '-'}) [{p.role}] -> {p.net or 'NC'}" for p in comp.pins[:16])
         more = f"\n  ... +{len(comp.pins)-16} more pins" if len(comp.pins) > 16 else ""
         self.insp_text.setPlainText(
             f"{comp.ref}  —  {comp.value}\n"
             f"Category : {comp.category}  |  Layer: {comp.layer}\n"
-            f"Sim Temp : {t_c:.1f} °C  |  Power: {p_w:.3f} W\n"
+            f"Sim Temp : {t_c:.1f} °C  |  Power: {p_w:.3f} W  |  Power-net I≈{net_i[1]:.2f} A ({net_i[0]})\n"
+            f"Operating: Vin={self.cfg.sim_vin_v:.1f} V, Iload={self.cfg.sim_iload_a:.1f} A, "
+            f"runtime={self.cfg.sim_duration_min / 60.0:.1f} h\n"
             f"V_rating : {comp.voltage_rating_v or '-'} V  |  Size: {comp.bbox_w:.1f}×{comp.bbox_h:.1f} mm\n"
             f"Footprint: {comp.footprint}\n"
             f"Pins ({len(comp.pins)}):\n{pins}{more}"
@@ -229,6 +292,16 @@ class MainWindow(QMainWindow):
         self.layer_checks.clear()
         if not self.board:
             return
+        self.active_layer_cb.blockSignals(True)
+        self.active_layer_cb.clear()
+        self.active_layer_cb.addItems(self.board.copper_layers)
+        if self.board_2d.active_layer in self.board.copper_layers:
+            self.active_layer_cb.setCurrentText(self.board_2d.active_layer)
+        elif self.board.copper_layers:
+            self.active_layer_cb.setCurrentIndex(0)
+        self.active_layer_cb.blockSignals(False)
+        if self.active_layer_cb.currentText():
+            self.board_2d.active_layer = self.active_layer_cb.currentText()
         for lname in self.board.copper_layers:
             th_um = self.board.copper_thickness_mm.get(lname, 0.035) * 1000
             chk = QCheckBox(f"■ {lname}  ({th_um:.0f} µm)")
@@ -241,9 +314,25 @@ class MainWindow(QMainWindow):
 
     def _sync_layers(self):
         vis = {n for n, c in self.layer_checks.items() if c.isChecked()}
+        for name, checkbox in self.layer_checks.items():
+            color = self.cfg.layer_colors.get(name, "#e6edf3")
+            active = name == self.board_2d.active_layer
+            checkbox.setStyleSheet(
+                f"QCheckBox {{ color: {color}; font-weight: bold; "
+                f"background-color: {'#26374a' if active else 'transparent'}; "
+                f"border: {'1px solid #58a6ff' if active else '1px solid transparent'}; padding: 2px; }}"
+            )
         self.board_2d.visible_layers = vis
         self.board_3d.visible_layers = vis
         self.board_2d.update(); self.board_3d.update()
+
+    def _set_active_layer(self, layer: str):
+        if not layer:
+            return
+        self.board_2d.active_layer = layer
+        self._sync_layers()
+        if self.board and self.board_2d.selected_ref:
+            self._update_inspector(self.board.components.get(self.board_2d.selected_ref))
 
     def _set_layer_preset(self, mode: str):
         for n, c in self.layer_checks.items():
@@ -280,10 +369,48 @@ class MainWindow(QMainWindow):
         if not self.board:
             return
         q = self.net_search.text().strip().lower()
-        nets = sorted({tr.net for tr in self.board.tracks if tr.net} | set(self.board.rail_voltages.keys()))
+        nets = sorted(
+            {tr.net for tr in self.board.tracks if tr.net}
+            | {zone.net for zone in self.board.zones if zone.net}
+            | set(self.board.rail_voltages)
+            | self.board.power_nets
+        )
         for n in nets:
             if not q or q in n.lower():
                 self.net_list.addItem(n)
+
+    def _select_net(self, item: QListWidgetItem):
+        net = item.text()
+        self.board_2d.highlighted_net = None if net == "(None)" else net
+        self.board_2d.update()
+        if net != "(None)":
+            self.net_class_cb.setCurrentText(self.cfg.net_classes.get(net, "AUTO"))
+
+    def _assign_net_class(self):
+        selected = self.net_list.currentItem()
+        if not selected or selected.text() == "(None)":
+            QMessageBox.information(self, "Net Class", "Select a net before assigning a class.")
+            return
+        net, net_class = selected.text(), self.net_class_cb.currentText()
+        if net_class == "AUTO":
+            self.cfg.net_classes.pop(net, None)
+        else:
+            self.cfg.net_classes[net] = net_class
+        self.run_all()
+        if self.board:
+            self.save_sidecar()
+
+    def _run_signal_test(self):
+        if not self.board:
+            QMessageBox.information(self, "Signal Check", "Open a PCB before running a signal check.")
+            return
+        report = simulate_signal_packet(
+            self.board, self.cfg, self.signal_protocol_cb.currentText(), self.signal_payload.text().strip()
+        )
+        self.board_2d.packet_nets = report.active_nets
+        self.board_2d.update()
+        self.signal_report.setPlainText(report.summary_text)
+        self.status.showMessage(f"Static {report.protocol} check: {report.rx_status}", 5000)
 
     def load_pcb(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open KiCad PCB", "", "KiCad PCB (*.kicad_pcb)")
@@ -291,12 +418,13 @@ class MainWindow(QMainWindow):
             return
         try:
             self.board = parse_kicad_pcb(Path(path), self.db, self.cfg)
+            self.board_2d.packet_nets.clear()
             loaded_db = load_project_db(self.board, self.cfg)
             self._rebuild_layer_panel()
             self._populate_objects()
             self._populate_nets()
             self.run_all()
-            self.board_2d.set_data(self.board, self.results)
+            self.board_2d.set_data(self.board, self.results, self.stress_events)
             self.board_3d.set_board(self.board)
             tag = " [Loaded KiFy.json]" if loaded_db else ""
             self.setWindowTitle(f"KiFy v0.3 — {self.board.title or Path(path).name}{tag}")
@@ -313,13 +441,26 @@ class MainWindow(QMainWindow):
         if not self.board:
             return
         run_physics_simulation(self.board, self.cfg)
+        self.stress_events = analyze_stress_failures(self.board, self.db, self.cfg)
         self.results = VerificationEngine(self.board, self.db, self.cfg).run_all()
         self._populate_components()
         self._populate_results()
         self.board_2d.results = self.results
+        self.board_2d.stress_events = self.stress_events
         self.board_2d.refresh_overlays()
         self.board_3d.update()
         self.sim_tab.refresh(self.board)
+        self.stress_table.setRowCount(len(self.stress_events))
+        for row, event in enumerate(self.stress_events):
+            values = [str(event.rank), event.ref, event.severity, event.reason]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.stress_table.setItem(row, col, item)
+        self.stress_table.resizeColumnsToContents()
+
+        if self.board_2d.selected_ref:
+            self._update_inspector(self.board.components.get(self.board_2d.selected_ref))
 
         n_p = sum(1 for r in self.results if r.severity == "PASS")
         n_w = sum(1 for r in self.results if r.severity == "WARN")

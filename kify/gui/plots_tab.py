@@ -116,19 +116,27 @@ class SimulationAndProofsTab(QWidget):
         root = QVBoxLayout(self)
 
         ctrl_box = QGroupBox("Live Operating Point & PCB Substrate")
-        ctrl_lay = QHBoxLayout(ctrl_box)
+        ctrl_lay = QVBoxLayout(ctrl_box)
 
         self.lbl_vin = QLabel(f"Vin: {self.cfg.sim_vin_v:.1f} V")
         self.sl_vin = QSlider(Qt.Horizontal)
-        self.sl_vin.setRange(50, 360)
+        self.sl_vin.setRange(10, 1000)
         self.sl_vin.setValue(int(self.cfg.sim_vin_v * 10))
         self.sl_vin.valueChanged.connect(self._on_sliders)
 
         self.lbl_i = QLabel(f"Iload: {self.cfg.sim_iload_a:.1f} A")
         self.sl_i = QSlider(Qt.Horizontal)
-        self.sl_i.setRange(5, 100)
+        self.sl_i.setRange(1, 150)
         self.sl_i.setValue(int(self.cfg.sim_iload_a * 10))
         self.sl_i.valueChanged.connect(self._on_sliders)
+
+        self.lbl_duration = QLabel()
+        hours, minutes = divmod(int(self.cfg.sim_duration_min), 60)
+        self.lbl_duration.setText(f"Runtime: {hours} h {minutes:02} min" if hours else f"Runtime: {minutes} min")
+        self.sl_duration = QSlider(Qt.Horizontal)
+        self.sl_duration.setRange(1, 600)
+        self.sl_duration.setValue(max(1, min(600, int(self.cfg.sim_duration_min))))
+        self.sl_duration.valueChanged.connect(self._on_sliders)
 
         self.lbl_t = QLabel(f"Tamb: {self.cfg.ambient_temp_c:.0f} °C")
         self.sl_t = QSlider(Qt.Horizontal)
@@ -144,8 +152,22 @@ class SimulationAndProofsTab(QWidget):
         btn_png = QPushButton("Export Plot PNG")
         btn_png.clicked.connect(self.exportPlotRequested.emit)
 
-        for w in (self.lbl_vin, self.sl_vin, self.lbl_i, self.sl_i, self.lbl_t, self.sl_t, QLabel("Substrate:"), self.sub_cb, btn_png):
-            ctrl_lay.addWidget(w)
+        operating_row = QHBoxLayout()
+        for label, slider in (
+            (self.lbl_vin, self.sl_vin),
+            (self.lbl_i, self.sl_i),
+            (self.lbl_t, self.sl_t),
+        ):
+            operating_row.addWidget(label)
+            operating_row.addWidget(slider, 1)
+        runtime_row = QHBoxLayout()
+        runtime_row.addWidget(self.lbl_duration)
+        runtime_row.addWidget(self.sl_duration, 1)
+        runtime_row.addWidget(QLabel("Substrate:"))
+        runtime_row.addWidget(self.sub_cb)
+        runtime_row.addWidget(btn_png)
+        ctrl_lay.addLayout(operating_row)
+        ctrl_lay.addLayout(runtime_row)
         root.addWidget(ctrl_box)
 
         split = QSplitter(Qt.Horizontal)
@@ -181,10 +203,17 @@ class SimulationAndProofsTab(QWidget):
         self.cfg.sim_vin_v = self.sl_vin.value() / 10.0
         self.cfg.sim_iload_a = self.sl_i.value() / 10.0
         self.cfg.ambient_temp_c = float(self.sl_t.value())
+        self.cfg.sim_duration_min = float(self.sl_duration.value())
+        self._update_control_labels()
+        self.simulationChanged.emit()
+
+    def _update_control_labels(self):
         self.lbl_vin.setText(f"Vin: {self.cfg.sim_vin_v:.1f} V")
         self.lbl_i.setText(f"Iload: {self.cfg.sim_iload_a:.1f} A")
         self.lbl_t.setText(f"Tamb: {self.cfg.ambient_temp_c:.0f} °C")
-        self.simulationChanged.emit()
+        hours, minutes = divmod(int(self.cfg.sim_duration_min), 60)
+        duration = f"{hours} h {minutes:02} min" if hours else f"{minutes} min"
+        self.lbl_duration.setText(f"Runtime: {duration}")
 
     def _on_substrate(self, text: str):
         self.cfg.substrate = text
@@ -198,6 +227,22 @@ class SimulationAndProofsTab(QWidget):
 
     def refresh(self, board: BoardModel | None):
         self.board = board
+        self.sl_vin.blockSignals(True)
+        self.sl_i.blockSignals(True)
+        self.sl_t.blockSignals(True)
+        self.sl_duration.blockSignals(True)
+        self.sub_cb.blockSignals(True)
+        self.sl_vin.setValue(int(round(self.cfg.sim_vin_v * 10)))
+        self.sl_i.setValue(int(round(self.cfg.sim_iload_a * 10)))
+        self.sl_t.setValue(int(round(self.cfg.ambient_temp_c)))
+        self.sl_duration.setValue(int(round(self.cfg.sim_duration_min)))
+        self.sub_cb.setCurrentText(self.cfg.substrate)
+        self.sl_vin.blockSignals(False)
+        self.sl_i.blockSignals(False)
+        self.sl_t.blockSignals(False)
+        self.sl_duration.blockSignals(False)
+        self.sub_cb.blockSignals(False)
+        self._update_control_labels()
         self.canvas.refresh(board)
         if not board:
             self.proofs_view.clear()

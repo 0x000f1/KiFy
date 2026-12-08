@@ -152,6 +152,7 @@ class BoardModel:
     tracks: List[TrackSegment] = field(default_factory=list)
     vias: List[Via] = field(default_factory=list)
     zones: List[CopperZone] = field(default_factory=list)
+    power_nets: set[str] = field(default_factory=set)
     rail_voltages: Dict[str, float] = field(default_factory=dict)
     thermal: Optional[ThermalResult] = None
     proofs: List[Tuple[str, str, str]] = field(default_factory=list)
