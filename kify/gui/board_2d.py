@@ -15,6 +15,7 @@ from .theme import impedance_color, thermal_color
 class Board2DWidget(QWidget):
     cursorMoved = Signal(float, float, str)
     componentInspected = Signal(object)
+    legendConfigureRequested = Signal()
 
     def __init__(self, cfg: KifyConfig, parent=None):
         super().__init__(parent)
@@ -41,6 +42,7 @@ class Board2DWidget(QWidget):
         self._stress_by_ref: Dict[str, StressEvent] = {}
         self._thermal_pixmap: Optional[QPixmap] = None
         self._zone_cache: List[tuple[str, str, QPolygonF, QRectF]] = []
+        self._legend_rect = QRectF()
         self._anim_phase: float = 0.0
 
         self._timer = QTimer(self)
@@ -78,7 +80,7 @@ class Board2DWidget(QWidget):
             ny, nx = len(grid), (len(grid[0]) if grid else 0)
             if nx and ny:
                 img = QImage(nx, ny, QImage.Format_RGBA8888)
-                t_min, t_max = self.cfg.ambient_temp_c, self.cfg.thermal_fail_c
+                t_min, t_max = self.cfg.resolve_thermal_legend_range(self.board)
                 alpha = int(self.cfg.heatmap_opacity * 255)
                 for y in range(ny):
                     for x in range(nx):
@@ -134,6 +136,9 @@ class Board2DWidget(QWidget):
             self._last_pos = event.position()
             self.setCursor(Qt.ClosedHandCursor)
         elif event.button() == Qt.LeftButton:
+            if not self._legend_rect.isNull() and self._legend_rect.contains(event.position()):
+                self.legendConfigureRequested.emit()
+                return
             wx, wy = self._s2w(event.position())
             hit = self._hit_component(wx, wy)
             if hit:
@@ -147,7 +152,10 @@ class Board2DWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._panning = False
-        self.setCursor(Qt.ArrowCursor)
+        if not self._legend_rect.isNull() and self._legend_rect.contains(event.position()):
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def mouseMoveEvent(self, event):
         pos = event.position()
@@ -159,6 +167,10 @@ class Board2DWidget(QWidget):
             self._last_pos = pos
             self.update()
             return
+        if not self._legend_rect.isNull() and self._legend_rect.contains(pos):
+            self.setCursor(Qt.PointingHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
         if not self.board:
             return
         wx, wy = self._s2w(pos)
@@ -257,30 +269,39 @@ class Board2DWidget(QWidget):
         if mode == "Impedance (Z₀ Ω)":
             target = self.cfg.target_impedance_ohm
             values = [track.impedance_ohm for track in self.board.tracks] if self.board else []
-            bounds = (
-                f"{min(values):.1f}–{max(values):.1f} Ω"
-                if values else "no track data"
-            )
-            return f"Trace impedance Z₀ · {bounds}", [
-                (impedance_color(target * 0.5, target), f"Low (< {target * 0.60:.1f} Ω)"),
-                (impedance_color(target * 0.7, target), f"Below target ({target * 0.60:.1f}–{target * 0.85:.1f} Ω)"),
-                (impedance_color(target, target), f"Target ({target:.1f} Ω ±15%)"),
-                (impedance_color(target * 1.3, target), f"High ({target * 1.15:.1f}–{target * 1.45:.1f} Ω)"),
-                (impedance_color(target * 1.6, target), f"Above target (> {target * 1.45:.1f} Ω)"),
+            bounds = f"{min(values):.1f}–{max(values):.1f} Ω" if values else "no tracks"
+            if self.cfg.legend_impedance_mode == "target":
+                tol_pct = self.cfg.legend_impedance_tol_pct
+                tol = tol_pct / 100.0
+                return f"Z₀ (target) · {bounds}", [
+                    (impedance_color(target * (1.0 - 2.6 * tol), target, tol_pct), f"Low (< {target * (1.0 - 2.5 * tol):.1f} Ω)"),
+                    (impedance_color(target * (1.0 - 1.5 * tol), target, tol_pct), f"Below ({target * (1.0 - 2.5 * tol):.1f}–{target * (1.0 - tol):.1f} Ω)"),
+                    (impedance_color(target, target, tol_pct), f"Target ({target:.1f} Ω ±{tol_pct:.0f}%)"),
+                    (impedance_color(target * (1.0 + 1.5 * tol), target, tol_pct), f"Above ({target * (1.0 + tol):.1f}–{target * (1.0 + 2.8 * tol):.1f} Ω)"),
+                    (impedance_color(target * (1.0 + 3.0 * tol), target, tol_pct), f"High (> {target * (1.0 + 2.8 * tol):.1f} Ω)"),
+                ]
+            z_lo, z_hi = self.cfg.resolve_impedance_legend_range(self.board)
+            step = (z_hi - z_lo) / 4.0
+            return f"Z₀ ({self.cfg.legend_impedance_mode}) · {bounds}", [
+                (impedance_color(z_lo + i * step, target, z_min=z_lo, z_max=z_hi), f"{z_lo + i * step:.1f} Ω")
+                for i in range(5)
             ]
         if mode == "Current Density":
-            return "Trace current density J (A/mm²)", [
-                (thermal_color(0.0, 0.0, 45.0), "0"),
-                (thermal_color(15.0, 0.0, 45.0), "15"),
-                (thermal_color(30.0, 0.0, 45.0), "30"),
-                (thermal_color(45.0, 0.0, 45.0), "≥ 45"),
+            j_lo, j_hi = self.cfg.resolve_current_legend_range(self.board)
+            step = (j_hi - j_lo) / 3.0
+            return f"J ({self.cfg.legend_current_mode}, A/mm²)", [
+                (thermal_color(j_lo + i * step, j_lo, j_hi), f"{j_lo + i * step:.2f} A/mm²")
+                for i in range(4)
             ]
         if mode == "Thermal Heatmap":
-            low, high = self.cfg.ambient_temp_c, self.cfg.thermal_fail_c
-            return "Trace / board temperature (°C)", [
-                (thermal_color(low, low, high), f"{low:.0f} ambient"),
-                (thermal_color((low + high) / 2.0, low, high), f"{(low + high) / 2.0:.0f}"),
-                (thermal_color(high, low, high), f"{high:.0f} fail"),
+            low, high = self.cfg.resolve_thermal_legend_range(self.board)
+            q1 = low + 0.33 * (high - low)
+            q2 = low + 0.67 * (high - low)
+            return f"Temp ({self.cfg.legend_thermal_mode}, °C)", [
+                (thermal_color(low, low, high), f"{low:.1f} °C (min)"),
+                (thermal_color(q1, low, high), f"{q1:.1f} °C"),
+                (thermal_color(q2, low, high), f"{q2:.1f} °C"),
+                (thermal_color(high, low, high), f"{high:.1f} °C (peak)"),
             ]
         if mode == "Verification Status":
             return "Verification status", [
@@ -290,7 +311,7 @@ class Board2DWidget(QWidget):
                 (QColor("#8b949e"), "No result"),
             ]
         if mode == "Animated Current Flow":
-            return "Power rail colors", [
+            return f"Flow (≥ {self.cfg.legend_flow_min_a:.2f} A)", [
                 (self._power_flow_color("+V_IN_MAIN"), "+VIN / protected"),
                 (self._power_flow_color("+5V"), "+5 V"),
                 (self._power_flow_color("+3.3V"), "+3.3 V"),
@@ -306,20 +327,28 @@ class Board2DWidget(QWidget):
 
     def _draw_legend(self, painter: QPainter):
         title, entries = self._legend_entries()
-        width = 250
+        width = 264
         height = 28 + 19 * len(entries)
         x = max(8, self.width() - width - 10)
         y = 10
+        self._legend_rect = QRectF(x, y, width, height)
         painter.save()
         painter.setBrush(QBrush(QColor(13, 17, 23, 235)))
         painter.setPen(QPen(QColor("#30363d"), 1))
-        painter.drawRoundedRect(QRectF(x, y, width, height), 5, 5)
+        painter.drawRoundedRect(self._legend_rect, 5, 5)
         painter.setPen(QColor("#e6edf3"))
         painter.setFont(QFont("Sans", 8, QFont.Weight.Bold))
         painter.drawText(
-            QRectF(x + 9, y + 5, width - 18, 18),
+            QRectF(x + 9, y + 5, width - 54, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             title,
+        )
+        painter.setPen(QColor("#58a6ff"))
+        painter.setFont(QFont("Monospace", 7, QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(x + width - 48, y + 5, 40, 18),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            "[Edit]",
         )
         painter.setFont(QFont("Monospace", 8))
         for index, (color, label) in enumerate(entries):
@@ -340,9 +369,10 @@ class Board2DWidget(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor("#0d1015"))
         if not self.board:
+            self._legend_rect = QRectF()
             p.setPen(QColor("#6e7681"))
             p.setFont(QFont("Sans", 13))
-            p.drawText(self.rect(), Qt.AlignCenter, "Open a .kicad_pcb file to begin")
+            p.drawText(self.rect(), Qt.AlignCenter, "Open a .kicad_pro or .kicad_pcb file to begin")
             return
 
         out = self.board.outline
@@ -397,7 +427,11 @@ class Board2DWidget(QWidget):
                     if zlay != layer:
                         continue
                     hi = (self.highlighted_net and znet == self.highlighted_net) or (znet in self.packet_nets)
-                    is_pwr_flow = (self.view_mode == "Animated Current Flow" and classify_net(znet, self.board, self.cfg) in ("POWER_FLAG", "GND"))
+                    is_pwr_flow = (
+                        self.view_mode == "Animated Current Flow"
+                        and classify_net(znet, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                        and simulated_net_current_a(znet, self.board, self.cfg) >= self.cfg.legend_flow_min_a
+                    )
                     if hi:
                         zc = QColor("#ffef5a"); zc.setAlpha(min(210, z_alpha + 85))
                     elif is_pwr_flow:
@@ -408,7 +442,6 @@ class Board2DWidget(QWidget):
                     p.setPen(Qt.NoPen)
                     p.drawPolygon(poly, Qt.OddEvenFill)
 
-                    # Animate clipped flow streaks instead of a dense grid of dots.
                     if is_pwr_flow and brect.width() > 3.0 and brect.height() > 3.0:
                         p.save()
                         streak_clip = QPainterPath()
@@ -431,6 +464,10 @@ class Board2DWidget(QWidget):
 
         # 4. Multi-Layer Tracks + Current Flow + Packet Animation
         alpha_tr = int(self.cfg.track_opacity * 255)
+        j_lo, j_hi = self.cfg.resolve_current_legend_range(self.board)
+        t_lo, t_hi = self.cfg.resolve_thermal_legend_range(self.board)
+        z_lo, z_hi = self.cfg.resolve_impedance_legend_range(self.board)
+
         for layer in draw_order:
             if layer not in self.visible_layers:
                 continue
@@ -441,11 +478,18 @@ class Board2DWidget(QWidget):
                 if in_pkt:
                     c = QColor("#00f5d4")
                 elif self.view_mode == "Impedance (Z₀ Ω)":
-                    c = impedance_color(tr.impedance_ohm, self.cfg.target_impedance_ohm)
+                    if self.cfg.legend_impedance_mode == "target":
+                        c = impedance_color(
+                            tr.impedance_ohm,
+                            self.cfg.target_impedance_ohm,
+                            self.cfg.legend_impedance_tol_pct,
+                        )
+                    else:
+                        c = impedance_color(tr.impedance_ohm, self.cfg.target_impedance_ohm, z_min=z_lo, z_max=z_hi)
                 elif self.view_mode == "Current Density":
-                    c = thermal_color(tr.current_density_a_mm2, 0.0, 45.0)
+                    c = thermal_color(tr.current_density_a_mm2, j_lo, j_hi)
                 elif self.view_mode == "Thermal Heatmap":
-                    c = thermal_color(self.cfg.ambient_temp_c + tr.temp_rise_c, self.cfg.ambient_temp_c, self.cfg.thermal_fail_c)
+                    c = thermal_color(self.cfg.ambient_temp_c + tr.temp_rise_c, t_lo, t_hi)
                 else:
                     c = QColor(self.cfg.layer_colors.get(layer, "#94a3b8"))
 
@@ -460,7 +504,11 @@ class Board2DWidget(QWidget):
                 p1, p2 = self._w2s(*tr.start), self._w2s(*tr.end)
                 p.drawLine(p1, p2)
 
-                if self.view_mode == "Animated Current Flow" and classify_net(tr.net, self.board, self.cfg) in ("POWER_FLAG", "GND"):
+                if (
+                    self.view_mode == "Animated Current Flow"
+                    and classify_net(tr.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                    and tr.sim_current_a >= self.cfg.legend_flow_min_a
+                ):
                     f = self._anim_phase
                     trail_start = max(0.0, f - 0.18)
                     flow_pen = QPen(self._power_flow_color(tr.net).lighter(155), max(2.0, tr.width_mm * self.zoom * 1.6))
@@ -489,7 +537,10 @@ class Board2DWidget(QWidget):
                 elif self.highlighted_net and v.net == self.highlighted_net:
                     vc = QColor("#ffef5a")
                 elif self.view_mode == "Animated Current Flow":
-                    flow_net = classify_net(v.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                    flow_net = (
+                        classify_net(v.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                        and simulated_net_current_a(v.net, self.board, self.cfg) >= self.cfg.legend_flow_min_a
+                    )
                     vc = self._power_flow_color(v.net) if flow_net else QColor("#38414d")
                 else:
                     vc = QColor(self.cfg.layer_colors.get("Via", "#c8d1dc"))
@@ -522,7 +573,10 @@ class Board2DWidget(QWidget):
                     elif self.highlighted_net and pin.net == self.highlighted_net:
                         pc = QColor("#ffef5a")
                     elif self.view_mode == "Animated Current Flow":
-                        flow_net = classify_net(pin.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                        flow_net = (
+                            classify_net(pin.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
+                            and simulated_net_current_a(pin.net, self.board, self.cfg) >= self.cfg.legend_flow_min_a
+                        )
                         pc = self._power_flow_color(pin.net) if flow_net else QColor("#3a4653")
                     else:
                         pc = QColor("#d4af37")

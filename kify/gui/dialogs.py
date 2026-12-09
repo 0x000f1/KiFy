@@ -1,8 +1,8 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QDoubleSpinBox, QFormLayout, QLabel,
+    QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget,
 )
 
@@ -128,15 +128,125 @@ class ComponentInspectorDialog(QDialog):
             pin.role = cb.currentText().strip() or "signal"
 
 
+class LegendSettingsDialog(QDialog):
+    """Configure simulation-adaptive or manual min/max scales for all 2D & 3D legends."""
+
+    def __init__(self, cfg: KifyConfig, board: BoardModel | None, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.board = board
+        self.setWindowTitle("Legend & Color Scale Settings")
+        self.resize(500, 460)
+
+        root = QVBoxLayout(self)
+        form = QFormLayout()
+
+        # 1. Thermal Legend
+        self.thm_mode = QComboBox()
+        self.thm_mode.addItems(["auto", "limits", "manual"])
+        self.thm_mode.setCurrentText(cfg.legend_thermal_mode)
+        form.addRow("Thermal Scale Mode (auto = sim min..peak):", self.thm_mode)
+
+        self.thm_min = QDoubleSpinBox()
+        self.thm_min.setRange(-50.0, 250.0)
+        self.thm_min.setSuffix(" °C")
+        self.thm_min.setValue(cfg.legend_thermal_min_c)
+        form.addRow("Thermal Manual Min:", self.thm_min)
+
+        self.thm_max = QDoubleSpinBox()
+        self.thm_max.setRange(-40.0, 300.0)
+        self.thm_max.setSuffix(" °C")
+        self.thm_max.setValue(cfg.legend_thermal_max_c)
+        form.addRow("Thermal Manual Max:", self.thm_max)
+
+        # 2. Current Density Legend
+        self.cur_mode = QComboBox()
+        self.cur_mode.addItems(["auto", "manual"])
+        self.cur_mode.setCurrentText(cfg.legend_current_mode)
+        form.addRow("Current Density Scale Mode:", self.cur_mode)
+
+        self.cur_min = QDoubleSpinBox()
+        self.cur_min.setRange(0.0, 500.0)
+        self.cur_min.setSuffix(" A/mm²")
+        self.cur_min.setValue(cfg.legend_current_min_a_mm2)
+        form.addRow("Current Density Manual Min:", self.cur_min)
+
+        self.cur_max = QDoubleSpinBox()
+        self.cur_max.setRange(0.5, 500.0)
+        self.cur_max.setSuffix(" A/mm²")
+        self.cur_max.setValue(cfg.legend_current_max_a_mm2)
+        form.addRow("Current Density Manual Max:", self.cur_max)
+
+        # 3. Impedance Legend
+        self.imp_mode = QComboBox()
+        self.imp_mode.addItems(["target", "auto", "manual"])
+        self.imp_mode.setCurrentText(cfg.legend_impedance_mode)
+        form.addRow("Impedance Z₀ Scale Mode:", self.imp_mode)
+
+        self.imp_tol = QDoubleSpinBox()
+        self.imp_tol.setRange(1.0, 80.0)
+        self.imp_tol.setSuffix(" %")
+        self.imp_tol.setValue(cfg.legend_impedance_tol_pct)
+        form.addRow("Impedance Target Tolerance:", self.imp_tol)
+
+        self.imp_min = QDoubleSpinBox()
+        self.imp_min.setRange(1.0, 300.0)
+        self.imp_min.setSuffix(" Ω")
+        self.imp_min.setValue(cfg.legend_impedance_min_ohm)
+        form.addRow("Impedance Manual Min:", self.imp_min)
+
+        self.imp_max = QDoubleSpinBox()
+        self.imp_max.setRange(5.0, 400.0)
+        self.imp_max.setSuffix(" Ω")
+        self.imp_max.setValue(cfg.legend_impedance_max_ohm)
+        form.addRow("Impedance Manual Max:", self.imp_max)
+
+        # 4. Current Flow Animation Threshold
+        self.flow_min = QDoubleSpinBox()
+        self.flow_min.setRange(0.01, 50.0)
+        self.flow_min.setDecimals(2)
+        self.flow_min.setSuffix(" A")
+        self.flow_min.setValue(cfg.legend_flow_min_a)
+        form.addRow("Animated Flow Min Current:", self.flow_min)
+
+        root.addLayout(form)
+
+        if board and board.thermal:
+            info = QLabel(
+                f"Active simulation thermal range: {board.thermal.min_temp_c:.1f} °C .. "
+                f"{board.thermal.max_temp_c:.1f} °C (in 'auto' mode, peak temperature maps to full hot yellow/white)."
+            )
+            info.setWordWrap(True)
+            root.addWidget(info)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def apply(self):
+        self.cfg.legend_thermal_mode = self.thm_mode.currentText()
+        self.cfg.legend_thermal_min_c = self.thm_min.value()
+        self.cfg.legend_thermal_max_c = self.thm_max.value()
+        self.cfg.legend_current_mode = self.cur_mode.currentText()
+        self.cfg.legend_current_min_a_mm2 = self.cur_min.value()
+        self.cfg.legend_current_max_a_mm2 = self.cur_max.value()
+        self.cfg.legend_impedance_mode = self.imp_mode.currentText()
+        self.cfg.legend_impedance_tol_pct = self.imp_tol.value()
+        self.cfg.legend_impedance_min_ohm = self.imp_min.value()
+        self.cfg.legend_impedance_max_ohm = self.imp_max.value()
+        self.cfg.legend_flow_min_a = self.flow_min.value()
+
+
 class SettingsDialog(QDialog):
-    """Comprehensive KiCad-style customization dialog (Theme, Rules, Physics, Rails)."""
+    """Comprehensive KiCad-style customization dialog (Theme, Rules, Physics, Legends, Rails)."""
 
     def __init__(self, cfg: KifyConfig, board: BoardModel | None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.board = board
         self.setWindowTitle("KiFy Settings & Simulation Parameters")
-        self.resize(620, 520)
+        self.resize(640, 540)
 
         root = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -231,7 +341,43 @@ class SettingsDialog(QDialog):
         f_p.addRow("Current Flow Animation Speed:", self.anim_spd)
         tabs.addTab(t_phy, "Thermal & Physics")
 
-        # --- Tab 4: Rail Load Currents (for Current Flow & Thermal) ---
+        # --- Tab 4: Legends & Color Scales ---
+        t_leg = QWidget()
+        f_l = QFormLayout(t_leg)
+        self.leg_thm_mode = QComboBox()
+        self.leg_thm_mode.addItems(["auto", "limits", "manual"])
+        self.leg_thm_mode.setCurrentText(cfg.legend_thermal_mode)
+        self.leg_thm_min = self._dspin(-50.0, 250.0, cfg.legend_thermal_min_c)
+        self.leg_thm_max = self._dspin(-40.0, 300.0, cfg.legend_thermal_max_c)
+
+        self.leg_cur_mode = QComboBox()
+        self.leg_cur_mode.addItems(["auto", "manual"])
+        self.leg_cur_mode.setCurrentText(cfg.legend_current_mode)
+        self.leg_cur_min = self._dspin(0.0, 500.0, cfg.legend_current_min_a_mm2)
+        self.leg_cur_max = self._dspin(0.5, 500.0, cfg.legend_current_max_a_mm2)
+
+        self.leg_imp_mode = QComboBox()
+        self.leg_imp_mode.addItems(["target", "auto", "manual"])
+        self.leg_imp_mode.setCurrentText(cfg.legend_impedance_mode)
+        self.leg_imp_tol = self._dspin(1.0, 80.0, cfg.legend_impedance_tol_pct)
+        self.leg_imp_min = self._dspin(1.0, 300.0, cfg.legend_impedance_min_ohm)
+        self.leg_imp_max = self._dspin(5.0, 400.0, cfg.legend_impedance_max_ohm)
+        self.leg_flow_min = self._dspin(0.01, 50.0, cfg.legend_flow_min_a)
+
+        f_l.addRow("Thermal Scale Mode:", self.leg_thm_mode)
+        f_l.addRow("Thermal Manual Min (°C):", self.leg_thm_min)
+        f_l.addRow("Thermal Manual Max (°C):", self.leg_thm_max)
+        f_l.addRow("Current Density Scale Mode:", self.leg_cur_mode)
+        f_l.addRow("Current Density Manual Min (A/mm²):", self.leg_cur_min)
+        f_l.addRow("Current Density Manual Max (A/mm²):", self.leg_cur_max)
+        f_l.addRow("Impedance Z₀ Scale Mode:", self.leg_imp_mode)
+        f_l.addRow("Impedance Target Tolerance (%):", self.leg_imp_tol)
+        f_l.addRow("Impedance Manual Min (Ω):", self.leg_imp_min)
+        f_l.addRow("Impedance Manual Max (Ω):", self.leg_imp_max)
+        f_l.addRow("Animated Flow Min Current (A):", self.leg_flow_min)
+        tabs.addTab(t_leg, "Legends & Scales")
+
+        # --- Tab 5: Rail Load Currents (for Current Flow & Thermal) ---
         t_rails = QWidget()
         v_rails = QVBoxLayout(t_rails)
         v_rails.addWidget(QLabel("Configure simulated DC load currents (A) per power rail:"))
@@ -288,6 +434,18 @@ class SettingsDialog(QDialog):
         self.cfg.default_input_voltage_v = self.vin_def.value()
         self.cfg.thermal_grid_res = self.grid_res.value()
         self.cfg.anim_speed = self.anim_spd.value()
+
+        self.cfg.legend_thermal_mode = self.leg_thm_mode.currentText()
+        self.cfg.legend_thermal_min_c = self.leg_thm_min.value()
+        self.cfg.legend_thermal_max_c = self.leg_thm_max.value()
+        self.cfg.legend_current_mode = self.leg_cur_mode.currentText()
+        self.cfg.legend_current_min_a_mm2 = self.leg_cur_min.value()
+        self.cfg.legend_current_max_a_mm2 = self.leg_cur_max.value()
+        self.cfg.legend_impedance_mode = self.leg_imp_mode.currentText()
+        self.cfg.legend_impedance_tol_pct = self.leg_imp_tol.value()
+        self.cfg.legend_impedance_min_ohm = self.leg_imp_min.value()
+        self.cfg.legend_impedance_max_ohm = self.leg_imp_max.value()
+        self.cfg.legend_flow_min_a = self.leg_flow_min.value()
 
         for row in range(self.rail_table.rowCount()):
             net = self.rail_table.item(row, 0).text()

@@ -24,6 +24,7 @@ from ..netlist import (
 )
 from ..physics import scaled_comp_power
 from ..profiles import ProfileComparison, SimulationProfileStore, compare_profiles
+from ..project import apply_kicad_project, find_companion_project, load_kicad_project
 from ..report import build_report_html, calculate_board_score, write_report_pdf
 from ..simulation import SimulationCache, SimulationSnapshot, run_board_simulation
 from ..spice import run_ngspice_simulation
@@ -36,7 +37,7 @@ from ..signal_sim import (
 )
 from .board_2d import Board2DWidget
 from .board_3d import Board3DWidget
-from .dialogs import ComponentInspectorDialog, SettingsDialog
+from .dialogs import ComponentInspectorDialog, LegendSettingsDialog, SettingsDialog
 from .plots_tab import SimulationAndProofsTab
 from .theme import get_stylesheet
 
@@ -122,10 +123,11 @@ class MainWindow(QMainWindow):
         # --- Menu Bar ---
         mb = self.menuBar()
         m_file = mb.addMenu("&File")
-        a_open = QAction("Open .kicad_pcb...", self); a_open.setShortcut("Ctrl+O"); a_open.triggered.connect(self.load_pcb)
+        a_open = QAction("Open Project / PCB...", self); a_open.setShortcut("Ctrl+O"); a_open.triggered.connect(self.load_pcb)
         a_save = QAction("Save Sidecar KiFy.json", self); a_save.setShortcut("Ctrl+S"); a_save.triggered.connect(self.save_sidecar)
+        a_leg = QAction("Legend Scales...", self); a_leg.triggered.connect(self.open_legend_settings)
         a_cfg = QAction("Settings...", self); a_cfg.setShortcut("Ctrl+,"); a_cfg.triggered.connect(self.open_settings)
-        m_file.addActions([a_open, a_save, a_cfg])
+        m_file.addActions([a_open, a_save, a_leg, a_cfg])
         a_netlist = QAction("Import Schematic Netlist...", self)
         a_netlist.triggered.connect(self.import_schematic_netlist)
         m_file.addAction(a_netlist)
@@ -146,7 +148,7 @@ class MainWindow(QMainWindow):
         tb.setMovable(False)
         self.addToolBar(tb)
 
-        b_open = QPushButton("Open PCB"); b_open.setObjectName("primary"); b_open.clicked.connect(self.load_pcb)
+        b_open = QPushButton("Open Project / PCB"); b_open.setObjectName("primary"); b_open.clicked.connect(self.load_pcb)
         b_run = QPushButton("Run Simulation (OK)"); b_run.clicked.connect(self.run_all)
         self.run_button = b_run
         b_save = QPushButton("Save KiFy.json"); b_save.clicked.connect(self.save_sidecar)
@@ -175,6 +177,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.mode_3d_cb)
 
         tb.addSeparator()
+        b_leg = QPushButton("Legend Scale"); b_leg.clicked.connect(self.open_legend_settings); tb.addWidget(b_leg)
         b_cfg = QPushButton("Settings"); b_cfg.clicked.connect(self.open_settings); tb.addWidget(b_cfg)
         self.lbl_summary = QLabel("No board loaded")
         self.lbl_summary.setToolTip(
@@ -191,6 +194,7 @@ class MainWindow(QMainWindow):
         self.board_2d = Board2DWidget(self.cfg)
         self.board_2d.cursorMoved.connect(lambda x, y, info: self.status.showMessage(f"X: {x:7.2f} mm   Y: {y:7.2f} mm   |   {info}"))
         self.board_2d.componentInspected.connect(self._update_inspector)
+        self.board_2d.legendConfigureRequested.connect(self.open_legend_settings)
         self.tabs.addTab(self.board_2d, "1. 2D Multi-Layer PCB")
 
         w_3d = QWidget()
@@ -205,6 +209,7 @@ class MainWindow(QMainWindow):
         v_3d.addLayout(bar_3d)
         self.board_3d = Board3DWidget(self.cfg)
         self.board_3d.componentInspected.connect(self._update_inspector)
+        self.board_3d.legendConfigureRequested.connect(self.open_legend_settings)
         v_3d.addWidget(self.board_3d, 1)
         self.tabs.addTab(w_3d, "2. 3D & Exploded Stackup")
 
@@ -403,7 +408,7 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, dock_insp)
 
         self.status = QStatusBar(); self.setStatusBar(self.status)
-        self.status.showMessage("Ready — Scroll=Zoom, Middle/Right Drag=Pan, Left Click=Inspect")
+        self.status.showMessage("Ready — Scroll=Zoom, Middle/Right Drag=Pan, Left Click=Inspect, Click Legend=Scale")
 
     def _on_grid_changed(self, text: str):
         try:
@@ -694,11 +699,27 @@ class MainWindow(QMainWindow):
         self.spice_output.setPlainText("\n".join(values))
 
     def load_pcb(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open KiCad PCB", "", "KiCad PCB (*.kicad_pcb)")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open KiCad Project or PCB",
+            "",
+            "KiCad Project or PCB (*.kicad_pro *.kicad_pcb);;KiCad Project (*.kicad_pro);;KiCad PCB (*.kicad_pcb)",
+        )
         if not path:
             return
+        selected = Path(path)
         try:
-            self.board = parse_kicad_pcb(Path(path), self.db, self.cfg)
+            project = None
+            if selected.suffix.lower() == ".kicad_pro":
+                project = load_kicad_project(selected)
+                pcb_path = project.pcb_path
+            else:
+                pcb_path = selected
+                pro_path = find_companion_project(pcb_path)
+                if pro_path:
+                    project = load_kicad_project(pro_path)
+
+            self.board = parse_kicad_pcb(pcb_path, self.db, self.cfg)
             self.board_2d.packet_nets.clear()
             self.latest_signal_report = None
             self.signal_report.clear()
@@ -706,15 +727,58 @@ class MainWindow(QMainWindow):
             self.netlist_source_label.setText("No schematic netlist imported")
             self.netlist_power_view.clear()
             self.netlist_diff_table.setRowCount(0)
+
             loaded_db = load_project_db(self.board, self.cfg)
+            project_notes: list[str] = []
+            if project is not None:
+                project_notes = apply_kicad_project(self.board, project, self.cfg, self.db)
+
+            # Auto-import companion schematic / netlist when opening a KiCad project
+            sch_candidate = None
+            if project is not None:
+                sch_candidate = project.schematic_path or project.fallback_netlist_path
+            elif pcb_path.with_suffix(".kicad_sch").is_file():
+                sch_candidate = pcb_path.with_suffix(".kicad_sch")
+
+            if sch_candidate is not None:
+                try:
+                    netlist = load_schematic_netlist(sch_candidate)
+                    apply_schematic_netlist(self.board, netlist, self.cfg)
+                    self.schematic_netlist = netlist
+                    self.netlist_source_label.setText(Path(netlist.source).name)
+                    self._populate_netlist_report()
+                    project_notes.append(f"Netlist: {Path(netlist.source).name}")
+                except (OSError, RuntimeError, ValueError) as net_exc:
+                    if (
+                        project is not None
+                        and project.fallback_netlist_path
+                        and sch_candidate != project.fallback_netlist_path
+                    ):
+                        try:
+                            netlist = load_schematic_netlist(project.fallback_netlist_path)
+                            apply_schematic_netlist(self.board, netlist, self.cfg)
+                            self.schematic_netlist = netlist
+                            self.netlist_source_label.setText(Path(netlist.source).name)
+                            self._populate_netlist_report()
+                            project_notes.append(f"Netlist: {Path(netlist.source).name}")
+                        except (OSError, RuntimeError, ValueError):
+                            self.netlist_source_label.setText(
+                                f"Schematic found ({sch_candidate.name}), netlist export unavailable"
+                            )
+                    else:
+                        self.netlist_source_label.setText(
+                            f"Schematic found ({sch_candidate.name}): {net_exc}"
+                        )
+
             self.profile_store = SimulationProfileStore(
-                Path(path).with_suffix(".kify-profiles.json")
+                pcb_path.with_suffix(".kify-profiles.json")
             )
             try:
                 self.profile_store.ensure_reference_snapshots(self.cfg)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 QMessageBox.warning(self, "Snapshot Profiles Unavailable", str(exc))
                 self.profile_store = None
+
             self._populate_simulation_profiles()
             self._rebuild_layer_panel()
             self._populate_objects()
@@ -723,8 +787,16 @@ class MainWindow(QMainWindow):
             self.board_3d.set_board(self.board)
             self.run_all()
             self._preload_reference_snapshots()
-            tag = " [Loaded KiFy.json]" if loaded_db else ""
-            self.setWindowTitle(f"KiFy v0.3 — {self.board.title or Path(path).name}{tag}")
+
+            tags = []
+            if project is not None:
+                tags.append(f"Project: {project.project_name}.kicad_pro")
+            if loaded_db:
+                tags.append("Loaded KiFy.json")
+            suffix = f" [{' | '.join(tags)}]" if tags else ""
+            self.setWindowTitle(f"KiFy v0.3 — {self.board.title or pcb_path.name}{suffix}")
+            if project_notes:
+                self.status.showMessage(" | ".join(project_notes), 7000)
         except Exception as exc:
             QMessageBox.critical(self, "Parse Error", str(exc))
 
@@ -990,12 +1062,27 @@ class MainWindow(QMainWindow):
                 self.res_table.setItem(row, col, it)
         self.res_table.resizeColumnsToContents()
 
+    def open_legend_settings(self):
+        dlg = LegendSettingsDialog(self.cfg, self.board, self)
+        if dlg.exec():
+            dlg.apply()
+            self.cfg.save(self.config_path)
+            self.board_2d.refresh_overlays()
+            self.board_3d.update()
+            self.sim_tab.canvas.update()
+            if self.board:
+                self.save_sidecar()
+            self.status.showMessage("Updated legend color scales.", 4000)
+
     def open_settings(self):
         dlg = SettingsDialog(self.cfg, self.board, self)
         if dlg.exec():
             dlg.apply()
             self.cfg.save(self.config_path)
             self.setStyleSheet(get_stylesheet(self.cfg.theme))
+            self.board_2d.refresh_overlays()
+            self.board_3d.update()
+            self.sim_tab.canvas.update()
             self.run_all()
             if self.board:
                 self.save_sidecar()

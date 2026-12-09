@@ -3,7 +3,7 @@ from PySide6.QtGui import QColor
 
 def thermal_color(temp_c: float, t_min: float, t_max: float) -> QColor:
     """FLIR Ironbow-inspired thermal colormap (deep blue -> purple -> red -> orange -> yellow -> white)."""
-    span = max(5.0, t_max - t_min)
+    span = max(1.0, t_max - t_min)
     t = max(0.0, min(1.0, (temp_c - t_min) / span))
     stops = [
         (0.00, (18, 24, 90)),
@@ -26,14 +26,34 @@ def thermal_color(temp_c: float, t_min: float, t_max: float) -> QColor:
     return QColor(255, 255, 240)
 
 
-def impedance_color(z0: float, target: float = 50.0) -> QColor:
-    """Maps Z0 deviation from target: cyan (low) -> green (on-target) -> amber/red (high)."""
+def impedance_color(
+    z0: float,
+    target: float = 50.0,
+    tol_pct: float = 15.0,
+    z_min: float | None = None,
+    z_max: float | None = None,
+) -> QColor:
+    """Maps Z0 either across an explicit [z_min, z_max] range or around target ± tol_pct."""
+    if z_min is not None and z_max is not None:
+        span = max(1.0, z_max - z_min)
+        t = max(0.0, min(1.0, (z0 - z_min) / span))
+        if t < 0.20:
+            return QColor("#2f81f7")
+        if t < 0.40:
+            return QColor("#39c5cf")
+        if t <= 0.65:
+            return QColor("#3fb950")
+        if t <= 0.85:
+            return QColor("#d29922")
+        return QColor("#f85149")
+
+    tol = max(0.01, tol_pct / 100.0)
     diff = (z0 - target) / max(10.0, target)
-    if abs(diff) <= 0.15:
+    if abs(diff) <= tol:
         return QColor("#3fb950")
-    if diff < -0.15:
-        return QColor("#39c5cf") if diff > -0.4 else QColor("#2f81f7")
-    return QColor("#d29922") if diff < 0.45 else QColor("#f85149")
+    if diff < -tol:
+        return QColor("#39c5cf") if diff > -2.5 * tol else QColor("#2f81f7")
+    return QColor("#d29922") if diff < 2.8 * tol else QColor("#f85149")
 
 
 def get_stylesheet(theme_name: str) -> str:
