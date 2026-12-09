@@ -77,10 +77,13 @@ def build_report_html(
         hotspot = max(thermal.comp_temps, key=thermal.comp_temps.__getitem__)
     outline = board.outline
 
+    sheets_text = ", ".join(board.hierarchical_sheets) if board.hierarchical_sheets else "Root only"
     summary_rows = [
         ("Board", board.title or Path(board.file_path).name or "Untitled"),
+        ("Project file", Path(board.project_file_path).name if board.project_file_path else "Not loaded"),
         ("Schematic netlist", Path(board.schematic_netlist_source).name if board.schematic_netlist_source else "Not imported"),
-        ("Outline", f"{outline.width:.2f} × {outline.height:.2f} mm"),
+        ("Hierarchical sheets", sheets_text),
+        ("Outline", f"{outline.width:.2f} × {outline.height:.2f} mm (thickness {board.board_thickness_mm:.2f} mm)"),
         ("Components / tracks / vias / zones",
          f"{len(board.components)} / {len(board.tracks)} / {len(board.vias)} / {len(board.zones)}"),
         ("Copper layers", ", ".join(board.copper_layers)),
@@ -132,11 +135,17 @@ def build_report_html(
         ) + "; " + (
             f"Tj max {comp.max_junction_temp_c:.1f} °C" if comp.max_junction_temp_c is not None else "Tj max N/A"
         ) + f"; uncertainty {comp.thermal_uncertainty_pct:.1f}%"
-        measured = (
-            f"{comp.measured_voltage_v:.2f} V" if comp.measured_voltage_v is not None else "V N/A"
-        ) + " / " + (
-            f"{comp.measured_temp_c:.2f} °C" if comp.measured_temp_c is not None else "T N/A"
-        )
+        measured_parts = []
+        if comp.measured_voltage_v is not None:
+            measured_parts.append(f"Lab {comp.measured_voltage_v:.2f} V")
+        else:
+            measured_parts.append("V N/A")
+        if comp.measured_temp_c is not None:
+            delta_str = f" (Δ={comp.measured_temp_c - temp:+.1f}°C)" if temp is not None else ""
+            measured_parts.append(f"Lab {comp.measured_temp_c:.2f} °C{delta_str}")
+        else:
+            measured_parts.append("T N/A")
+        measured = " / ".join(measured_parts)
         component_rows.append((
             comp.ref,
             f"{comp.value} ({comp.category})",
@@ -163,12 +172,25 @@ def build_report_html(
         for event in stress_events
     ] or [("—", "—", "No events", "")]
     rail_rows = [
-        (net, f"{voltage:.3f}", f"{cfg.rail_currents_a.get(net, cfg.sim_iload_a):.3f}")
+        (
+            net,
+            f"{voltage:.3f}",
+            f"{cfg.rail_currents_a.get(net, cfg.sim_iload_a):.3f}",
+            f"{board.rail_ir_drop_v[net] * 1000.0:.1f} mV" if net in board.rail_ir_drop_v else "—",
+        )
         for net, voltage in sorted(board.rail_voltages.items())
     ] or [
-        (net, "Not measured", f"{current:.3f}")
+        (net, "Not measured", f"{current:.3f}", "—")
         for net, current in sorted(cfg.rail_currents_a.items())
     ]
+    diff_pair_rows = [
+        (dp.pair_name, dp.layer, f"{dp.width_mm:.3f}", f"{dp.spacing_mm:.3f}", f"{dp.z_diff_ohm:.1f}", f"{dp.target_ohm:.1f}")
+        for dp in board.diff_pair_results
+    ] or [("No routed differential pairs detected", "", "", "", "", "")]
+    clearance_rows = [
+        (v.layer, f"{v.net_a} / {v.net_b}", f"{v.voltage_diff_v:.1f} V", f"{v.measured_mm:.3f} mm", f">= {v.required_mm:.3f} mm", v.details)
+        for v in board.clearance_violations
+    ] or [("No copper clearance violations detected", "", "", "", "", "")]
     net_class_rows = [
         (net, net_class)
         for net, net_class in sorted(cfg.net_classes.items())
@@ -180,7 +202,7 @@ def build_report_html(
     netlist_rows = [
         (diff.ref, diff.pin, diff.schematic_net or "NC", diff.pcb_net or "NC", diff.status)
         for diff in compare_board_netlist(board)
-    ] or [("No imported schematic netlist", "", "", "", "")]
+    ] or [("Synchronized / no differences", "", "", "", "")]
     if packet_report:
         signal_rows = [
             ("Protocol", packet_report.protocol),
@@ -237,8 +259,12 @@ tr {{ page-break-inside: avoid; }}
 {_table(["Item", "Value"], summary_rows)}
 <h2>Stackup</h2>
 {_table(["Layer", "Type", "Thickness (mm)", "εr", "Z (mm)"], stackup_rows)}
-<h2>Power rails</h2>
-{_table(["Net", "Voltage (V)", "Configured current (A)"], rail_rows)}
+<h2>Power rails & DC IR-Drop</h2>
+{_table(["Net", "Voltage (V)", "Configured current (A)", "Worst-case IR drop"], rail_rows)}
+<h2>Differential pairs</h2>
+{_table(["Pair", "Layer", "Width (mm)", "Edge gap (mm)", "Zdiff (Ω)", "Target (Ω)"], diff_pair_rows)}
+<h2>Copper clearance screening (IPC-2221B)</h2>
+{_table(["Layer", "Nets", "ΔV", "Measured gap", "Required", "Details"], clearance_rows)}
 <h2>Custom net classes</h2>
 {_table(["Net", "Class"], net_class_rows)}
 <h2>Route summary by layer and net</h2>

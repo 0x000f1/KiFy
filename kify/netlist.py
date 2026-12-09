@@ -4,11 +4,12 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, List, Set
 import xml.etree.ElementTree as ET
 
 from .config import KifyConfig
 from .models import BoardModel
+from .schematic_parser import parse_kicad_schematic_hierarchy
 
 
 @dataclass
@@ -16,6 +17,7 @@ class SchematicNetlist:
     source: str
     nets: Dict[str, Set[tuple[str, str]]] = field(default_factory=dict)
     pin_types: Dict[str, str] = field(default_factory=dict)
+    hierarchical_sheets: List[str] = field(default_factory=list)
 
     @property
     def net_by_pin(self) -> Dict[str, str]:
@@ -35,7 +37,19 @@ class NetlistDifference:
     status: str
 
 
-def _read_xml_netlist(path: Path, source: str) -> SchematicNetlist:
+def normalize_net_name(net: str) -> str:
+    """Normalizes KiCad escaped net names (e.g. '{slash}' -> '/') for reliable comparison."""
+    if not net:
+        return ""
+    cleaned = net.replace("{slash}", "/").replace("{backslash}", "\\").strip()
+    if cleaned.lower().startswith("unconnected-("):
+        return ""
+    return cleaned
+
+
+def _read_xml_netlist(
+    path: Path, source: str, hierarchical_sheets: List[str] | None = None
+) -> SchematicNetlist:
     try:
         root = ET.parse(path).getroot()
     except (ET.ParseError, OSError) as exc:
@@ -47,9 +61,12 @@ def _read_xml_netlist(path: Path, source: str) -> SchematicNetlist:
     if nets_node is None:
         raise ValueError("The netlist has no <nets> section.")
 
-    parsed = SchematicNetlist(source=source)
+    parsed = SchematicNetlist(
+        source=source,
+        hierarchical_sheets=list(hierarchical_sheets or []),
+    )
     for net_node in nets_node.findall("net"):
-        net_name = net_node.get("name")
+        net_name = normalize_net_name(net_node.get("name") or "")
         if not net_name:
             continue
         nodes: Set[tuple[str, str]] = set()
@@ -61,7 +78,8 @@ def _read_xml_netlist(path: Path, source: str) -> SchematicNetlist:
             pintype = node.get("pintype", "")
             if pintype:
                 parsed.pin_types[f"{ref}.{pin}"] = pintype
-        parsed.nets[net_name] = nodes
+        if nodes:
+            parsed.nets[net_name] = nodes
     return parsed
 
 
@@ -73,25 +91,39 @@ def load_schematic_netlist(path: Path) -> SchematicNetlist:
     if source.suffix.lower() != ".kicad_sch":
         return _read_xml_netlist(source, str(source))
 
+    # Always parse the S-expression hierarchy to discover all sub-sheets and provide a CLI-free fallback
+    sexp_parsed = parse_kicad_schematic_hierarchy(source)
+    sheets = sexp_parsed.hierarchical_sheets
+
     cli = shutil.which("kicad-cli")
-    if not cli:
-        raise RuntimeError("kicad-cli is required to export a schematic netlist.")
-    with tempfile.TemporaryDirectory(prefix="kify-netlist-") as temp_dir:
-        output = Path(temp_dir) / "schematic.xml"
-        try:
-            result = subprocess.run(
-                [cli, "sch", "export", "netlist", "--format", "kicadxml", "--output", str(output), str(source)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("KiCad netlist export timed out after 60 seconds.") from exc
-        if result.returncode:
-            message = result.stderr.strip() or result.stdout.strip() or "KiCad CLI returned an error."
-            raise RuntimeError(f"KiCad netlist export failed: {message}")
-        return _read_xml_netlist(output, str(source))
+    if cli:
+        with tempfile.TemporaryDirectory(prefix="kify-netlist-") as temp_dir:
+            output = Path(temp_dir) / "schematic.xml"
+            try:
+                result = subprocess.run(
+                    [cli, "sch", "export", "netlist", "--format", "kicadxml", "--output", str(output), str(source)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+                if result.returncode == 0 and output.is_file():
+                    return _read_xml_netlist(output, str(source), hierarchical_sheets=sheets)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+    norm_nets: Dict[str, Set[tuple[str, str]]] = {}
+    for raw_net, nodes in sexp_parsed.nets.items():
+        clean = normalize_net_name(raw_net)
+        if clean:
+            norm_nets.setdefault(clean, set()).update(nodes)
+
+    return SchematicNetlist(
+        source=str(source),
+        nets=norm_nets,
+        pin_types=dict(sexp_parsed.pin_types),
+        hierarchical_sheets=sheets,
+    )
 
 
 def _rail_voltage(net: str, cfg: KifyConfig) -> float | None:
@@ -105,6 +137,7 @@ def apply_schematic_netlist(board: BoardModel, netlist: SchematicNetlist, cfg: K
     board.schematic_netlist_source = netlist.source
     board.schematic_net_by_pin = netlist.net_by_pin
     board.schematic_net_pintypes = dict(netlist.pin_types)
+    board.hierarchical_sheets = list(netlist.hierarchical_sheets)
 
     for net, nodes in netlist.nets.items():
         if any(
@@ -122,14 +155,19 @@ def compare_board_netlist(board: BoardModel) -> list[NetlistDifference]:
         return []
 
     pcb_by_pin = {
-        f"{ref}.{pin.number}": pin.net
+        f"{ref}.{pin.number}": normalize_net_name(pin.net)
         for ref, component in board.components.items()
         for pin in component.pins
-        if pin.net
+        if normalize_net_name(pin.net)
+    }
+    sch_by_pin = {
+        key: normalize_net_name(net)
+        for key, net in board.schematic_net_by_pin.items()
+        if normalize_net_name(net)
     }
     differences: list[NetlistDifference] = []
-    for key in sorted(set(board.schematic_net_by_pin) | set(pcb_by_pin)):
-        schematic_net = board.schematic_net_by_pin.get(key, "")
+    for key in sorted(set(sch_by_pin) | set(pcb_by_pin)):
+        schematic_net = sch_by_pin.get(key, "")
         pcb_net = pcb_by_pin.get(key, "")
         if schematic_net == pcb_net:
             continue

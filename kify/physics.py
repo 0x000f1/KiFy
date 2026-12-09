@@ -1,5 +1,5 @@
 import ast
-from collections import defaultdict
+from collections import defaultdict, deque
 import math
 import operator
 import re
@@ -173,7 +173,7 @@ def scaled_comp_power(comp, vin_v: float, iload_a: float) -> float:
 
 
 def _solve_linear_system(matrix: List[List[float]], rhs: List[float]) -> Optional[List[float]]:
-    """Gaussian elimination with partial pivoting for small/medium nodal conductance matrices."""
+    """Gaussian elimination with partial pivoting for nodal conductance matrices."""
     n = len(rhs)
     if n == 0:
         return []
@@ -199,7 +199,7 @@ def _solve_linear_system(matrix: List[List[float]], rhs: List[float]) -> Optiona
 
 
 def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
-    """Solves branch currents and worst-case DC IR-drop on routed power rails."""
+    """Solves branch currents and worst-case DC IR-drop on routed & zone-stitched power rails."""
     board.rail_ir_drop_v.clear()
     board.comp_supply_voltage_v.clear()
 
@@ -212,13 +212,18 @@ def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
     for idx, via in enumerate(board.vias):
         if via.net:
             vias_by_net[via.net].append(idx)
-            via.sim_current_a = 0.0
+
+    zones_by_net: Dict[str, List] = defaultdict(list)
+    for zone in board.zones:
+        if zone.net and len(zone.points) >= 3:
+            zones_by_net[zone.net].append(zone)
 
     for rail_net, nominal_v in sorted(board.rail_voltages.items()):
         if rail_net.upper() in ("GND", "PGND", "AGND", "VSS"):
             continue
         tr_indices = tracks_by_net.get(rail_net, [])
-        if not tr_indices:
+        net_zones = zones_by_net.get(rail_net, [])
+        if not tr_indices and not net_zones:
             continue
 
         total_rail_i = simulated_net_current_a(rail_net, board, cfg)
@@ -236,13 +241,20 @@ def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
             return idx
 
         edges: List[Tuple[int, int, float, str, int]] = []
+        adj: Dict[int, List[int]] = defaultdict(list)
+
+        def _add_edge(u: int, v: int, r_ohm: float, kind: str, obj_idx: int) -> None:
+            if u == v:
+                return
+            edges.append((u, v, max(1e-5, r_ohm), kind, obj_idx))
+            adj[u].append(v)
+            adj[v].append(u)
+
         for t_idx in tr_indices:
             tr = board.tracks[t_idx]
             u = _nid(tr.start[0], tr.start[1], tr.layer)
             v = _nid(tr.end[0], tr.end[1], tr.layer)
-            if u != v:
-                r_ohm = max(1e-5, tr.resistance_mohm / 1000.0)
-                edges.append((u, v, r_ohm, "track", t_idx))
+            _add_edge(u, v, tr.resistance_mohm / 1000.0, "track", t_idx)
 
         for v_idx in vias_by_net.get(rail_net, []):
             via = board.vias[v_idx]
@@ -250,54 +262,86 @@ def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
             for i in range(len(board.copper_layers) - 1):
                 u = _nid(via.x, via.y, board.copper_layers[i])
                 v = _nid(via.x, via.y, board.copper_layers[i + 1])
-                if u != v:
-                    edges.append((u, v, via_r, "via", v_idx))
+                _add_edge(u, v, via_r, "via", v_idx)
 
-        if not edges or len(node_index) < 2 or len(node_index) > 350:
-            continue
-
-        source_nodes: set[int] = set()
-        sink_nodes_by_comp: Dict[str, int] = {}
-
-        def _nearest_node(px: float, py: float, preferred_layer: str) -> Optional[int]:
-            best_id = None
-            best_d = 0.65
-            for (nx_c, ny_c, nlay), nid in node_index.items():
-                if nlay != preferred_layer:
-                    continue
-                d = math.hypot(nx_c - px, ny_c - py)
-                if d < best_d:
-                    best_d = d
-                    best_id = nid
-            if best_id is not None:
-                return best_id
-            for (nx_c, ny_c, _nlay), nid in node_index.items():
-                d = math.hypot(nx_c - px, ny_c - py)
-                if d < best_d:
-                    best_d = d
-                    best_id = nid
-            return best_id
-
+        # Ensure every pin on rail_net has a node and connects to overlapping tracks/zones
+        pin_nodes: List[Tuple[str, int, bool, float, float, str]] = []
         for ref, comp in board.components.items():
             for pin in comp.pins:
                 if pin.net != rail_net:
                     continue
-                nid = _nearest_node(pin.x, pin.y, pin.layer)
-                if nid is None:
-                    continue
+                layers = board.copper_layers if pin.is_tht else [pin.layer]
+                p_nid = _nid(pin.x, pin.y, layers[0])
+                for extra_lay in layers[1:]:
+                    extra_nid = _nid(pin.x, pin.y, extra_lay)
+                    _add_edge(p_nid, extra_nid, 1e-3, "pad", -1)
+
+                for (nx_c, ny_c, nlay), other_id in list(node_index.items()):
+                    if other_id == p_nid or nlay not in layers:
+                        continue
+                    d = math.hypot(nx_c - pin.x, ny_c - pin.y)
+                    if d <= max(0.55, 0.6 * max(pin.size_x, pin.size_y)):
+                        _add_edge(p_nid, other_id, max(2e-4, d * 0.002), "pad", -1)
+
                 is_source = (
                     pin.role in ("power_out", "sw")
-                    or (comp.category in ("connector", "fuse", "shunt_resistor", "mosfet", "schottky_diode")
-                        and ("V_IN" in rail_net.upper() or "V_PROTECTED" in rail_net.upper()))
+                    or comp.category == "inductor"
+                    or (
+                        comp.category in ("connector", "fuse", "shunt_resistor", "mosfet", "schottky_diode")
+                        and ("V_IN" in rail_net.upper() or "V_PROTECTED" in rail_net.upper())
+                    )
                 )
-                if is_source:
-                    source_nodes.add(nid)
-                else:
-                    sink_nodes_by_comp[ref] = nid
+                pin_nodes.append((ref, p_nid, is_source, pin.x, pin.y, layers[0]))
+
+        # Stitch nodes inside the same copper zone pour using sheet resistance
+        if net_zones:
+            all_nodes = list(node_index.items())
+            for zone in net_zones:
+                t_mm = max(0.01, board.copper_thickness_mm.get(zone.layer, 0.035))
+                r_sheet = CU_RESISTIVITY_OHM_MM / t_mm
+                inside_ids = [
+                    nid for (nx_c, ny_c, nlay), nid in all_nodes
+                    if nlay == zone.layer and _point_in_polygon(nx_c, ny_c, zone.points)
+                ]
+                if len(inside_ids) >= 2:
+                    hub = inside_ids[0]
+                    hx, hy = next(
+                        (nx_c, ny_c) for (nx_c, ny_c, _nl), nid in all_nodes if nid == hub
+                    )
+                    for other_id in inside_ids[1:]:
+                        ox, oy = next(
+                            (nx_c, ny_c) for (nx_c, ny_c, _nl), nid in all_nodes if nid == other_id
+                        )
+                        dist = max(0.2, math.hypot(ox - hx, oy - hy))
+                        _add_edge(hub, other_id, max(5e-4, r_sheet * (dist / 2.0)), "zone", -1)
+
+        if not edges or len(node_index) < 2 or len(node_index) > 450:
+            continue
+
+        source_nodes: set[int] = set()
+        sink_nodes_by_comp: Dict[str, int] = {}
+        for ref, p_nid, is_source, _px, _py, _lay in pin_nodes:
+            if is_source:
+                source_nodes.add(p_nid)
+            else:
+                sink_nodes_by_comp[ref] = p_nid
 
         if not source_nodes:
             source_nodes.add(0)
-        sinks = {ref: nid for ref, nid in sink_nodes_by_comp.items() if nid not in source_nodes}
+
+        reachable: set[int] = set(source_nodes)
+        queue: deque[int] = deque(source_nodes)
+        while queue:
+            curr = queue.popleft()
+            for nxt in adj.get(curr, ()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+
+        sinks = {
+            ref: nid for ref, nid in sink_nodes_by_comp.items()
+            if nid not in source_nodes and nid in reachable
+        }
         if not sinks:
             continue
 
@@ -312,10 +356,9 @@ def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
             g_mat[u][v] -= g
             g_mat[v][u] -= g
 
-        # Tie disconnected components gently to nominal_v so matrix stays nonsingular
         for i in range(n_nodes):
-            g_mat[i][i] += 1e-9
-            rhs[i] += 1e-9 * nominal_v
+            g_mat[i][i] += 1e-6
+            rhs[i] += 1e-6 * nominal_v
 
         i_per_sink = total_rail_i / len(sinks)
         for nid in sinks.values():
@@ -331,27 +374,32 @@ def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
             continue
 
         min_v = min(voltages[nid] for nid in sinks.values())
-        drop_v = max(0.0, nominal_v - min_v)
+        drop_v = max(0.0, min(nominal_v, nominal_v - min_v))
         board.rail_ir_drop_v[rail_net] = drop_v
 
         for ref, nid in sinks.items():
-            board.comp_supply_voltage_v[ref] = voltages[nid]
+            board.comp_supply_voltage_v[ref] = max(0.0, voltages[nid])
+
+        for v_idx in vias_by_net.get(rail_net, []):
+            board.vias[v_idx].sim_current_a = 0.0
 
         for u, v, r_ohm, kind, obj_idx in edges:
+            if u not in reachable or v not in reachable:
+                continue
             branch_i = abs(voltages[u] - voltages[v]) / r_ohm
-            if kind == "track":
+            if kind == "track" and obj_idx >= 0:
                 tr = board.tracks[obj_idx]
                 tr.sim_current_a = max(1e-4, branch_i)
                 area_mm2 = max(1e-5, tr.width_mm * board.copper_thickness_mm.get(tr.layer, 0.035))
                 tr.current_density_a_mm2 = tr.sim_current_a / area_mm2
                 tr.temp_rise_c = min(140.0, ((tr.sim_current_a / max(0.05, tr.max_current_a)) ** 2) * cfg.ampacity_delta_t_c)
-            elif kind == "via":
+            elif kind == "via" and obj_idx >= 0:
                 via = board.vias[obj_idx]
                 via.sim_current_a = max(via.sim_current_a, branch_i)
 
 
 def compute_differential_pairs(board: BoardModel, cfg: KifyConfig) -> List[DiffPairResult]:
-    """Detects differential signal pairs and calculates coupled Zdiff from actual routed spacing."""
+    """Detects differential signal pairs and calculates coupled Zdiff from parallel routed segments."""
     net_tracks: Dict[str, List] = defaultdict(list)
     for tr in board.tracks:
         if tr.net:
@@ -401,8 +449,19 @@ def compute_differential_pairs(board: BoardModel, cfg: KifyConfig) -> List[DiffP
         widths: List[float] = []
 
         for p_tr in pos_segs:
+            dx1, dy1 = p_tr.end[0] - p_tr.start[0], p_tr.end[1] - p_tr.start[1]
+            l1 = math.hypot(dx1, dy1)
+            if l1 < 0.2:
+                continue
             for n_tr in neg_segs:
                 if p_tr.layer != n_tr.layer:
+                    continue
+                dx2, dy2 = n_tr.end[0] - n_tr.start[0], n_tr.end[1] - n_tr.start[1]
+                l2 = math.hypot(dx2, dy2)
+                if l2 < 0.2:
+                    continue
+                cos_ang = abs((dx1 * dx2 + dy1 * dy2) / (l1 * l2))
+                if cos_ang < 0.85:
                     continue
                 mx1, my1 = 0.5 * (p_tr.start[0] + p_tr.end[0]), 0.5 * (p_tr.start[1] + p_tr.end[1])
                 mx2, my2 = 0.5 * (n_tr.start[0] + n_tr.end[0]), 0.5 * (n_tr.start[1] + n_tr.end[1])
@@ -417,12 +476,12 @@ def compute_differential_pairs(board: BoardModel, cfg: KifyConfig) -> List[DiffP
             continue
         spacings.sort()
         widths.sort()
-        s_med = spacings[len(spacings) // 2]
+        s_coupled = spacings[len(spacings) // 4]
         w_med = widths[len(widths) // 2]
         dom_layer = max(layer_counts, key=layer_counts.__getitem__)
         t_mm = board.copper_thickness_mm.get(dom_layer, 0.035)
         h_mm, er, is_strip = _dielectric_height_and_er(board, dom_layer, cfg)
-        z_diff = calc_differential_impedance_ohm(w_med, s_med, t_mm, h_mm, er, is_strip, cfg)
+        z_diff = calc_differential_impedance_ohm(w_med, s_coupled, t_mm, h_mm, er, is_strip, cfg)
 
         u_lbl = label.upper()
         target = 90.0 if "USB" in u_lbl else (120.0 if "CAN" in u_lbl else 100.0)
@@ -441,7 +500,7 @@ def compute_differential_pairs(board: BoardModel, cfg: KifyConfig) -> List[DiffP
             layer=dom_layer,
             z_diff_ohm=z_diff,
             target_ohm=target,
-            spacing_mm=s_med,
+            spacing_mm=s_coupled,
             width_mm=w_med,
         ))
     return results
@@ -471,7 +530,7 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
         via.max_current_a = calc_via_ampacity_a(via.drill_mm, cfg.via_max_temp_rise_c, cfg)
         via.sim_current_a = simulated_net_current_a(via.net, board, cfg) if classify_net(via.net, board, cfg) == "POWER_FLAG" else 0.0
 
-    # Solve branched DC IR-drop and update actual branch currents on power rails
+    # Solve branched & zone-stitched DC IR-drop on power rails
     solve_dc_ir_drop(board, cfg)
 
     # Compute coupled differential pair impedances & copper clearances
