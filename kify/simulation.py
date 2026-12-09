@@ -12,6 +12,7 @@ from .engine import VerificationEngine
 from .models import BoardModel, CheckResult
 from .physics import run_physics_simulation
 from .signal_sim import StressEvent, analyze_stress_failures
+from .spice import run_automatic_board_spice
 
 
 @dataclass
@@ -27,6 +28,7 @@ def run_board_simulation(
     cfg: KifyConfig,
 ) -> SimulationSnapshot:
     run_physics_simulation(board, cfg)
+    board.spice_result = run_automatic_board_spice(board, cfg)
     stress_events = analyze_stress_failures(board, db, cfg)
     results = VerificationEngine(board, db, cfg).run_all()
     return SimulationSnapshot(board, results, stress_events)
@@ -70,6 +72,7 @@ class SimulationCache:
             ],
             "vias": [asdict(via) for via in board.vias],
             "zones": [asdict(zone) for zone in board.zones],
+            "keepouts": [asdict(ko) for ko in board.keepouts],
             "power_nets": sorted(board.power_nets),
             "rail_voltages": normalized_rails,
             "schematic_netlist_source": board.schematic_netlist_source,

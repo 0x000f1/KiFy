@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-import math
 from pathlib import Path
 import re
 import shutil
@@ -27,6 +26,8 @@ _ANALYSIS_RE = re.compile(r"^\s*\.(?:op|tran|ac|dc)\b", re.IGNORECASE | re.MULTI
 _NODE_VOLTAGE_RE = re.compile(r"^v\(([^)]+)\)\s*=\s*([-+0-9.eE]+)", re.IGNORECASE | re.MULTILINE)
 _DEVICE_CURRENT_RE = re.compile(r"^i\(([^)]+)\)\s*=\s*([-+0-9.eE]+)", re.IGNORECASE | re.MULTILINE)
 _PRINT_VALUE_RE = re.compile(r"^\s*([A-Za-z0-9_.$+#-]+)\s*=\s*([-+0-9.eE]+)\s*$", re.MULTILINE)
+_MODEL_DEF_RE = re.compile(r"^\s*\.model\s+([A-Za-z0-9_.$+-]+)", re.IGNORECASE | re.MULTILINE)
+_SUBCKT_DEF_RE = re.compile(r"^\s*\.subckt\s+([A-Za-z0-9_.$+-]+)", re.IGNORECASE | re.MULTILINE)
 
 
 def _spice_node(net: str) -> str:
@@ -44,30 +45,126 @@ def _spice_dev(ref: str) -> str:
 
 
 def _sanitize_kicad_spice_netlist(netlist: str) -> str:
-    """Cleans raw KiCad schematic SPICE exports (e.g. '10m 3W 1%', unmodeled LEDs/fuses)."""
+    """Cleans raw KiCad schematic SPICE exports so unmodeled symbols & mounting holes do not crash ngspice."""
+    defined_models = {m.lower() for m in _MODEL_DEF_RE.findall(netlist)}
+    defined_subckts = {s.lower() for s in _SUBCKT_DEF_RE.findall(netlist)}
+
+    header_models = [
+        "* KiFy fallback SPICE models for unmodeled KiCad schematic symbols",
+        ".model __kify_d_gen D(IS=1e-12 N=1.05 RS=0.05)",
+        ".model __kify_d_schottky D(IS=2e-6 N=1.08 RS=0.025)",
+        ".model __kify_d_zener D(IS=1e-12 N=1.1 BV=15 IBV=1e-3)",
+        ".model __kify_d_led D(IS=1e-18 N=2.2 RS=2.0)",
+        ".model __kify_nmos NMOS(VTO=2.0 KP=5.0)",
+        ".model __kify_pmos PMOS(VTO=-2.0 KP=5.0)",
+    ]
+
     out_lines: List[str] = []
+    discovered_nodes: set[str] = set()
+    injected_models = False
+
+    def _track_nodes(nodes: List[str]) -> None:
+        for nd in nodes:
+            low = nd.lower()
+            if low and low != "0" and not low.startswith("unconnected-"):
+                discovered_nodes.add(low)
+
     for raw_line in netlist.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith(("*", ".", "+")):
+        if not line:
             out_lines.append(raw_line)
             continue
+        if line.startswith("*"):
+            out_lines.append(raw_line)
+            if not injected_models:
+                out_lines.extend(header_models)
+                injected_models = True
+            continue
+        if not injected_models:
+            out_lines.extend(header_models)
+            injected_models = True
+
+        if line.startswith((".", "+")):
+            out_lines.append(raw_line)
+            continue
+
         tokens = line.split()
-        prefix = tokens[0][0].upper()
+        dev_name = tokens[0]
+        dev_up = dev_name.upper()
+        prefix = dev_up[0]
+
+        # Skip mechanical holes, fiducials, logos, and single-pin test points
+        if dev_up.startswith(("H", "FID", "MH", "MP", "LOGO", "TP", "G***")):
+            out_lines.append(f"* [KiFy skipped mechanical/non-SPICE symbol] {raw_line}")
+            continue
+
+        # Passive R / C / L: strip KiCad wattage/tolerance/dielectric suffixes (e.g. '10m 3W 1%')
         if prefix in ("R", "C", "L") and len(tokens) >= 4:
-            # Keep only element name, n+, n-, and numeric value (strip '3W', '1%', 'X7R', 'COG', etc.)
+            _track_nodes(tokens[1:3])
             val_tok = tokens[3].replace("Ω", "").replace("Ohm", "").replace("µ", "u").replace("μ", "u")
             m = re.match(r"^([0-9]+(?:\.[0-9]+)?(?:[fpnumkMGT]|meg)?)", val_tok, re.IGNORECASE)
             if m:
-                out_lines.append(f"{tokens[0]} {tokens[1]} {tokens[2]} {m.group(1)}")
+                out_lines.append(f"{dev_name} {tokens[1]} {tokens[2]} {m.group(1)}")
                 continue
-        if prefix == "F" and len(tokens) < 4:
-            # KiCad fuse exported as 'F1 _f1' without a current-sense source; replace with 5 mOhm link
-            if len(tokens) == 3:
-                out_lines.append(f"R_{tokens[0]} {tokens[1]} {tokens[2]} 5m")
+
+        # Fuses exported as 'F1 n1 n2 _f1' -> replace with 5 mOhm resistive link
+        if prefix == "F":
+            if len(tokens) >= 3 and not tokens[2].startswith("_"):
+                _track_nodes(tokens[1:3])
+                out_lines.append(f"R_{dev_name} {tokens[1]} {tokens[2]} 5m")
             else:
-                out_lines.append(f"* KiFy skipped incomplete fuse line: {raw_line}")
+                out_lines.append(f"* [KiFy skipped unmodeled fuse] {raw_line}")
             continue
+
+        # Diodes & LEDs: map undefined model names to fallback diode models
+        if prefix == "D" and len(tokens) >= 4:
+            _track_nodes(tokens[1:3])
+            mdl = tokens[3].lower()
+            if mdl not in defined_models:
+                if "led" in mdl or "ws2812" in mdl:
+                    mdl = "__kify_d_led"
+                elif any(k in mdl for k in ("bzt", "smbj", "smaj", "zener", "tvs")):
+                    mdl = "__kify_d_zener"
+                elif any(k in mdl for k in ("b560", "ss3", "ss5", "mbr", "schottky")):
+                    mdl = "__kify_d_schottky"
+                else:
+                    mdl = "__kify_d_gen"
+            out_lines.append(f"{dev_name} {tokens[1]} {tokens[2]} {mdl}")
+            continue
+
+        # Transistors (MOSFETs exported as Q* with 3 pins + model)
+        if prefix == "Q" and len(tokens) >= 5:
+            mdl = tokens[-1].lower()
+            if mdl not in defined_models:
+                _track_nodes(tokens[1:4])
+                mos_mdl = "__kify_pmos" if ("p" in mdl and "80p" in mdl or mdl.startswith("p")) else "__kify_nmos"
+                out_lines.append(f"M_{dev_name} {tokens[1]} {tokens[2]} {tokens[3]} {tokens[3]} {mos_mdl}")
+                continue
+
+        # Subcircuits (X*) referencing undefined .subckt
+        if prefix == "X" and len(tokens) >= 3:
+            sub_name = tokens[-1].lower()
+            if sub_name not in defined_subckts:
+                _track_nodes(tokens[1:-1])
+                out_lines.append(f"* [KiFy skipped unmodeled subcircuit] {raw_line}")
+                continue
+
+        # Connectors (J*, JP*), switches (SW*), and unmodeled ICs (U*)
+        if dev_up.startswith(("J", "JP", "SW", "U")):
+            _track_nodes(tokens[1:-1] if len(tokens) > 2 else tokens[1:])
+            out_lines.append(f"* [KiFy skipped unmodeled symbol] {raw_line}")
+            continue
+
+        if len(tokens) >= 3:
+            _track_nodes(tokens[1:3])
         out_lines.append(raw_line)
+
+    # Ensure every remaining node has a DC path to ground so ngspice never fails on floating nodes
+    if discovered_nodes:
+        out_lines.append("* KiFy high-impedance DC reference bleeds")
+        for idx, nd in enumerate(sorted(discovered_nodes), start=1):
+            out_lines.append(f"R_KIFY_BLEED_{idx} {nd} 0 1G")
+
     return "\n".join(out_lines) + "\n"
 
 
@@ -176,7 +273,6 @@ def build_behavioral_spice_netlist(board: BoardModel, cfg: KifyConfig) -> str:
             continue
         i_load = simulated_net_current_a(rnet, board, cfg)
         if i_load > 1e-4:
-            # Use resistive equivalent load so DC operating point always converges cleanly
             r_load = max(0.05, v_nom / i_load)
             lines.append(f"R_LOAD_{snode} {snode} 0 {r_load:.4f}")
 
