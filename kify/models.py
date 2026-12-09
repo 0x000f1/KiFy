@@ -2,7 +2,7 @@ import csv
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -122,6 +122,16 @@ class CopperZone:
 
 
 @dataclass
+class KeepoutZone:
+    layer: str
+    points: List[Tuple[float, float]] = field(default_factory=list)
+    no_tracks: bool = True
+    no_vias: bool = True
+    no_pour: bool = True
+    no_footprints: bool = True
+
+
+@dataclass
 class BoardOutline:
     min_x: float = 0.0
     min_y: float = 0.0
@@ -185,6 +195,7 @@ class BoardModel:
     tracks: List[TrackSegment] = field(default_factory=list)
     vias: List[Via] = field(default_factory=list)
     zones: List[CopperZone] = field(default_factory=list)
+    keepouts: List[KeepoutZone] = field(default_factory=list)
     power_nets: set[str] = field(default_factory=set)
     rail_voltages: Dict[str, float] = field(default_factory=dict)
     schematic_netlist_source: str = ""
@@ -203,6 +214,7 @@ class BoardModel:
     comp_supply_voltage_v: Dict[str, float] = field(default_factory=dict)
     diff_pair_results: List[DiffPairResult] = field(default_factory=list)
     clearance_violations: List[ClearanceViolation] = field(default_factory=list)
+    spice_result: Optional[Any] = None
 
 
 @dataclass

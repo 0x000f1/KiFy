@@ -7,8 +7,9 @@ from .config import KifyConfig
 from .datasheet_db import DatasheetDB
 from .models import BoardModel, CheckResult, Component
 from .netlist import compare_board_netlist
-from .physics import safe_eval_formula
+from .physics import _point_in_polygon, safe_eval_formula
 from .signal_sim import classify_net, uart_net_directions
+from .spice import _spice_node
 
 
 class VerificationEngine:
@@ -29,12 +30,139 @@ class VerificationEngine:
         res.extend(self.check_via_ampacity())
         res.extend(self.check_dc_ir_drop())
         res.extend(self.check_copper_clearance())
+        res.extend(self.check_keepout_zones())
+        res.extend(self.check_critical_unconnected_pins())
+        res.extend(self.check_bom_readiness())
+        res.extend(self.check_spice_operating_point())
         res.extend(self.check_thermal_hotspots())
         res.extend(self.check_component_junction_limits())
         res.extend(self.check_measured_deviations())
         res.extend(self.check_schematic_netlist())
         res.extend(self.check_project_design_rules())
         return res
+
+    def check_keepout_zones(self) -> List[CheckResult]:
+        if not self.board.keepouts:
+            return []
+        out: List[CheckResult] = []
+        for idx, ko in enumerate(self.board.keepouts, start=1):
+            violations: List[str] = []
+            if ko.no_tracks:
+                for tr in self.board.tracks:
+                    if tr.layer != ko.layer:
+                        continue
+                    mx, my = 0.5 * (tr.start[0] + tr.end[0]), 0.5 * (tr.start[1] + tr.end[1])
+                    if (
+                        _point_in_polygon(tr.start[0], tr.start[1], ko.points)
+                        or _point_in_polygon(tr.end[0], tr.end[1], ko.points)
+                        or _point_in_polygon(mx, my, ko.points)
+                    ):
+                        violations.append(f"Track {tr.net or 'unassigned'}")
+            if ko.no_vias:
+                for via in self.board.vias:
+                    if _point_in_polygon(via.x, via.y, ko.points):
+                        violations.append(f"Via {via.net or 'unassigned'}")
+            if ko.no_pour:
+                for zn in self.board.zones:
+                    if zn.layer != ko.layer or not zn.points:
+                        continue
+                    if any(_point_in_polygon(px, py, ko.points) for px, py in zn.points[::max(1, len(zn.points) // 16)]):
+                        violations.append(f"Zone {zn.net or 'unassigned'}")
+            if ko.no_footprints:
+                for comp in self.board.components.values():
+                    if comp.layer != ko.layer:
+                        continue
+                    if _point_in_polygon(comp.center_x, comp.center_y, ko.points):
+                        violations.append(f"Component {comp.ref}")
+
+            unique_viol = sorted(set(violations))
+            if unique_viol:
+                out.append(CheckResult(
+                    "PCB-KO-01",
+                    "FAIL",
+                    f"Keepout #{idx} ({ko.layer})",
+                    "Keepout / Antenna zone intrusion check",
+                    f"{len(unique_viol)} intrusion(s)",
+                    "0 copper/component intrusions",
+                    f"Intruding items: {', '.join(unique_viol[:6])}.",
+                ))
+            else:
+                out.append(CheckResult(
+                    "PCB-KO-01",
+                    "PASS",
+                    f"Keepout #{idx} ({ko.layer})",
+                    "Keepout / Antenna zone intrusion check",
+                    "Clear (0 intrusions)",
+                    "0 copper/component intrusions",
+                    "No tracks, vias, pours, or footprints violate keepout rules.",
+                ))
+        return out
+
+    def check_critical_unconnected_pins(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        critical_roles = {"vin", "vcc", "gnd", "fb", "sw", "boot"}
+        for comp in sorted(self.board.components.values(), key=lambda c: c.ref):
+            if comp.category in ("resistor", "shunt_resistor", "capacitor", "inductor", "connector", "led", "diode", "schottky_diode", "zener_diode", "tvs_diode", "fuse"):
+                continue
+            unconnected = [
+                p for p in comp.pins
+                if p.role in critical_roles and (not p.net or p.net.lower().startswith("unconnected-("))
+            ]
+            if unconnected:
+                pins_desc = ", ".join(f"{p.number}({p.name or p.role})" for p in unconnected)
+                out.append(CheckResult(
+                    "SCH-PIN-01",
+                    "FAIL",
+                    comp.ref,
+                    f"Unconnected critical IC pin(s) ({comp.value})",
+                    pins_desc,
+                    "All power/FB/SW/BOOT pins connected",
+                    "Verify schematic symbol pins are wired before ordering PCB.",
+                ))
+        return out
+
+    def check_bom_readiness(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        missing_vals = [
+            c.ref for c in sorted(self.board.components.values(), key=lambda x: x.ref)
+            if not c.value.strip() or c.value.strip() in ("~", "?")
+        ]
+        if missing_vals:
+            out.append(CheckResult(
+                "BOM-01",
+                "WARN",
+                ", ".join(missing_vals[:8]),
+                "Missing component values for assembly/BOM",
+                f"{len(missing_vals)} component(s)",
+                "All components have valid part values",
+                "Populate component values before generating BOM / ordering.",
+            ))
+        return out
+
+    def check_spice_operating_point(self) -> List[CheckResult]:
+        spice = self.board.spice_result
+        if spice is None or not getattr(spice, "node_voltages_v", None):
+            return []
+        out: List[CheckResult] = []
+        for rail_net, expected_v in sorted(self.board.rail_voltages.items()):
+            if expected_v <= 0.1 or rail_net.upper() in ("GND", "PGND", "AGND"):
+                continue
+            snode = _spice_node(rail_net)
+            sim_v = spice.node_voltages_v.get(snode)
+            if sim_v is None:
+                continue
+            err_pct = abs(sim_v - expected_v) / max(0.1, expected_v) * 100.0
+            sev = "PASS" if err_pct <= 5.0 else ("WARN" if err_pct <= 12.0 else "FAIL")
+            out.append(CheckResult(
+                "SPICE-01",
+                sev,
+                rail_net,
+                f"ngspice DC operating point ({snode})",
+                f"{sim_v:.3f} V ({err_pct:.1f}%)",
+                f"{expected_v:.2f} V (±5%)",
+                "Verified automatically via behavioral ngspice operating-point simulation.",
+            ))
+        return out
 
     def check_differential_pairs(self) -> List[CheckResult]:
         out: List[CheckResult] = []
@@ -177,6 +305,34 @@ class VerificationEngine:
                     f">= {min_vd or 0.0:.3f} / {min_drill or 0.0:.3f} mm",
                     f"Checked against {proj_name} board.design_settings.rules.",
                 ))
+
+            min_edge = rules.get("min_copper_edge_clearance")
+            if min_edge and min_edge > 0 and self.board.tracks:
+                bd = self.board.outline
+                worst_edge = None
+                worst_target = ""
+                for tr in self.board.tracks:
+                    half_w = 0.5 * tr.width_mm
+                    for px, py in (tr.start, tr.end):
+                        d_edge = min(
+                            px - bd.min_x,
+                            bd.max_x - px,
+                            py - bd.min_y,
+                            bd.max_y - py,
+                        ) - half_w
+                        if worst_edge is None or d_edge < worst_edge:
+                            worst_edge = d_edge
+                            worst_target = f"{tr.layer} ({tr.net or 'unassigned'})"
+                if worst_edge is not None:
+                    out.append(CheckResult(
+                        "PCB-DRC-04",
+                        "PASS" if worst_edge + 1e-4 >= min_edge else "FAIL",
+                        worst_target,
+                        "Board edge copper clearance (.kicad_pro)",
+                        f"{max(0.0, worst_edge):.3f} mm",
+                        f">= {min_edge:.3f} mm",
+                        f"Minimum copper-to-Edge.Cuts margin from {proj_name}.",
+                    ))
 
         if self.board.project_netclasses and self.board.project_netclass_assignments and self.board.tracks:
             for net_name, nc_name in sorted(self.board.project_netclass_assignments.items()):
