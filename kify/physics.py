@@ -253,7 +253,7 @@ def compute_thermal_sweep(board: BoardModel, cfg: KifyConfig, currents: List[flo
     rth_scale = 1.0 / (0.65 + 0.35 * (cfg.effective_k_th() / 0.35))
     cands = [c for c in board.components.values() if c.category in ("buck_regulator", "mosfet", "shunt_resistor", "mcu", "schottky_diode", "tvs_diode")]
     cands.sort(key=lambda c: scaled_comp_power(c, cfg.sim_vin_v, cfg.sim_iload_a), reverse=True)
-    tracked = cands[:5]
+    tracked = cands
 
     curves: Dict[str, List[float]] = {c.ref: [] for c in tracked}
     curves["Board Max"] = []

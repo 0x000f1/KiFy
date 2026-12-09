@@ -78,7 +78,7 @@ class Board2DWidget(QWidget):
             ny, nx = len(grid), (len(grid[0]) if grid else 0)
             if nx and ny:
                 img = QImage(nx, ny, QImage.Format_RGBA8888)
-                t_min, t_max = self.board.thermal.min_temp_c, self.board.thermal.max_temp_c
+                t_min, t_max = self.cfg.ambient_temp_c, self.cfg.thermal_fail_c
                 alpha = int(self.cfg.heatmap_opacity * 255)
                 for y in range(ny):
                     for x in range(nx):
@@ -212,7 +212,13 @@ class Board2DWidget(QWidget):
                 best_d, best_tr = d, tr
         if best_tr:
             ncls = classify_net(best_tr.net, self.board, self.cfg)
-            return f"Track [{best_tr.layer}] {best_tr.net} ({ncls}) | w={best_tr.width_mm:.2f}mm | Z0={best_tr.impedance_ohm:.1f}Ω | Imax={best_tr.max_current_a:.2f}A | Isim={best_tr.sim_current_a:.2f}A"
+            return (
+                f"Track [{best_tr.layer}] {best_tr.net} ({ncls}) | "
+                f"w={best_tr.width_mm:.2f}mm | Z0={best_tr.impedance_ohm:.2f}Ω | "
+                f"J={best_tr.current_density_a_mm2:.2f}A/mm² | "
+                f"Imax={best_tr.max_current_a:.2f}A | Isim={best_tr.sim_current_a:.2f}A | "
+                f"ΔT={best_tr.temp_rise_c:.2f}°C"
+            )
         if self.board.thermal:
             out = self.board.outline
             if out.min_x <= wx <= out.max_x and out.min_y <= wy <= out.max_y:
@@ -245,6 +251,89 @@ class Board2DWidget(QWidget):
         if net_class == "GND":
             return QColor("#8ac926")
         return QColor("#94a3b8")
+
+    def _legend_entries(self) -> tuple[str, List[tuple[QColor, str]]]:
+        mode = self.view_mode
+        if mode == "Impedance (Z₀ Ω)":
+            target = self.cfg.target_impedance_ohm
+            values = [track.impedance_ohm for track in self.board.tracks] if self.board else []
+            bounds = (
+                f"{min(values):.1f}–{max(values):.1f} Ω"
+                if values else "no track data"
+            )
+            return f"Trace impedance Z₀ · {bounds}", [
+                (impedance_color(target * 0.5, target), f"Low (< {target * 0.60:.1f} Ω)"),
+                (impedance_color(target * 0.7, target), f"Below target ({target * 0.60:.1f}–{target * 0.85:.1f} Ω)"),
+                (impedance_color(target, target), f"Target ({target:.1f} Ω ±15%)"),
+                (impedance_color(target * 1.3, target), f"High ({target * 1.15:.1f}–{target * 1.45:.1f} Ω)"),
+                (impedance_color(target * 1.6, target), f"Above target (> {target * 1.45:.1f} Ω)"),
+            ]
+        if mode == "Current Density":
+            return "Trace current density J (A/mm²)", [
+                (thermal_color(0.0, 0.0, 45.0), "0"),
+                (thermal_color(15.0, 0.0, 45.0), "15"),
+                (thermal_color(30.0, 0.0, 45.0), "30"),
+                (thermal_color(45.0, 0.0, 45.0), "≥ 45"),
+            ]
+        if mode == "Thermal Heatmap":
+            low, high = self.cfg.ambient_temp_c, self.cfg.thermal_fail_c
+            return "Trace / board temperature (°C)", [
+                (thermal_color(low, low, high), f"{low:.0f} ambient"),
+                (thermal_color((low + high) / 2.0, low, high), f"{(low + high) / 2.0:.0f}"),
+                (thermal_color(high, low, high), f"{high:.0f} fail"),
+            ]
+        if mode == "Verification Status":
+            return "Verification status", [
+                (QColor("#2ea043"), "PASS"),
+                (QColor("#d29922"), "WARN"),
+                (QColor("#f85149"), "FAIL"),
+                (QColor("#8b949e"), "No result"),
+            ]
+        if mode == "Animated Current Flow":
+            return "Power rail colors", [
+                (self._power_flow_color("+V_IN_MAIN"), "+VIN / protected"),
+                (self._power_flow_color("+5V"), "+5 V"),
+                (self._power_flow_color("+3.3V"), "+3.3 V"),
+                (self._power_flow_color("GND"), "GND"),
+            ]
+        if not self.board:
+            return "Visible copper layers", []
+        return "Visible copper layers", [
+            (QColor(self.cfg.layer_colors.get(layer, "#94a3b8")), layer)
+            for layer in self.board.copper_layers
+            if layer in self.visible_layers
+        ]
+
+    def _draw_legend(self, painter: QPainter):
+        title, entries = self._legend_entries()
+        width = 250
+        height = 28 + 19 * len(entries)
+        x = max(8, self.width() - width - 10)
+        y = 10
+        painter.save()
+        painter.setBrush(QBrush(QColor(13, 17, 23, 235)))
+        painter.setPen(QPen(QColor("#30363d"), 1))
+        painter.drawRoundedRect(QRectF(x, y, width, height), 5, 5)
+        painter.setPen(QColor("#e6edf3"))
+        painter.setFont(QFont("Sans", 8, QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(x + 9, y + 5, width - 18, 18),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            title,
+        )
+        painter.setFont(QFont("Monospace", 8))
+        for index, (color, label) in enumerate(entries):
+            row_y = y + 28 + index * 19
+            painter.setBrush(QBrush(color))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(x + 10, row_y + 2, 18, 12), 2, 2)
+            painter.setPen(QColor("#c9d1d9"))
+            painter.drawText(
+                QRectF(x + 36, row_y, width - 44, 17),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+        painter.restore()
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -471,6 +560,8 @@ class Board2DWidget(QWidget):
                 p.setPen(QPen(QColor("#ffffff"), 2)); p.setBrush(Qt.NoBrush); p.drawEllipse(hpt, 8, 8)
                 p.setFont(QFont("Monospace", 9, QFont.Bold))
                 p.drawText(hpt + QPointF(10, -4), f"MAX {self.board.thermal.max_temp_c:.1f}°C")
+
+        self._draw_legend(p)
 
         # 8. Floating Component Hover Card right next to cursor
         if self._hover_comp and not self._panning:

@@ -2,7 +2,8 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QDoubleSpinBox, QSplitter, QTextEdit, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QPushButton, QDoubleSpinBox, QSplitter,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
 from ..config import KifyConfig, PCB_SUBSTRATES
@@ -17,14 +18,48 @@ class ThermalPlotCanvas(QWidget):
         super().__init__(parent)
         self.cfg = cfg
         self.board: BoardModel | None = None
-        self.currents = [0.5 + 0.5 * i for i in range(20)]  # 0.5 A .. 10.0 A
+        self.currents: list[float] = []
         self.curves: dict[str, list[float]] = {}
+        self.visible_curves: set[str] | None = None
         self.setMinimumHeight(320)
 
     def refresh(self, board: BoardModel | None):
+        same_board = self.board is not None and board is not None and self.board.file_path == board.file_path
         self.board = board
-        self.curves = compute_thermal_sweep(board, self.cfg, self.currents) if board else {}
+        if not board:
+            self.currents = []
+            self.curves = {}
+            self.visible_curves = None
+            self.update()
+            return
+        operating_current = self.cfg.sim_iload_a
+        self.currents = sorted({
+            0.1 + 0.5 * i for i in range(30)
+        } | {15.0, operating_current})
+        previous_selection = self.visible_curves if same_board else None
+        self.curves = compute_thermal_sweep(board, self.cfg, self.currents)
+        if previous_selection is None:
+            self.visible_curves = set(self.curves)
+        else:
+            self.visible_curves = previous_selection & self.curves.keys()
         self.update()
+
+    def set_visible_curves(self, names: set[str]):
+        self.visible_curves = names & self.curves.keys()
+        self.update()
+
+    def operating_value(self, name: str) -> float | None:
+        values = self.curves.get(name)
+        if values is None or len(values) != len(self.currents) or not values:
+            return None
+        operating_current = self.cfg.sim_iload_a
+        nearest = min(range(len(self.currents)), key=lambda index: abs(self.currents[index] - operating_current))
+        return values[nearest]
+
+    def curve_color(self, name: str) -> QColor:
+        palette = ["#ff7b72", "#79c0ff", "#56d364", "#e3b341", "#d2a8ff", "#ffffff"]
+        names = list(self.curves)
+        return QColor(palette[names.index(name) % len(palette)])
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -46,9 +81,18 @@ class ThermalPlotCanvas(QWidget):
             p.drawText(plot, Qt.AlignCenter, "Load a .kicad_pcb to plot Temperature vs. Current curves")
             return
 
+        visible_curves = {
+            name: values for name, values in self.curves.items()
+            if self.visible_curves is None or name in self.visible_curves
+        }
+        if not visible_curves:
+            p.setPen(QColor("#6e7681"))
+            p.drawText(plot, Qt.AlignCenter, "Select one or more plot series from the list")
+            return
+
         y_min = max(0.0, self.cfg.ambient_temp_c - 5.0)
-        y_max = max(self.cfg.thermal_fail_c + 15.0, max(max(vs) for vs in self.curves.values()) + 8.0)
-        x_min, x_max = self.currents[0], self.currents[-1]
+        y_max = max(self.cfg.thermal_fail_c + 15.0, max(max(vs) for vs in visible_curves.values()) + 8.0)
+        x_min, x_max = min(self.currents), max(self.currents)
 
         def map_pt(xv: float, yv: float) -> QPointF:
             sx = plot.left() + (xv - x_min) / max(1e-6, x_max - x_min) * plot.width()
@@ -65,11 +109,12 @@ class ThermalPlotCanvas(QWidget):
             p.drawText(QRectF(4, sy - 8, pad_l - 8, 16), Qt.AlignRight | Qt.AlignVCenter, f"{yv:.0f}°C")
             p.setPen(QPen(QColor("#21262d"), 1))
 
-        for xv in range(1, 11):
+        x_step = max(1, int((x_max - x_min) / 10))
+        for xv in range(int(x_min) + 1, int(x_max) + 1, x_step):
             sx = map_pt(float(xv), y_min).x()
             p.drawLine(QPointF(sx, plot.top()), QPointF(sx, plot.bottom()))
             p.setPen(QColor("#8b949e"))
-            p.drawText(QRectF(sx - 16, plot.bottom() + 6, 32, 16), Qt.AlignCenter, f"{xv}A")
+            p.drawText(QRectF(sx - 22, plot.bottom() + 6, 44, 16), Qt.AlignCenter, f"{xv}A")
             p.setPen(QPen(QColor("#21262d"), 1))
 
         p.setPen(QPen(QColor("#30363d"), 1.5))
@@ -82,22 +127,19 @@ class ThermalPlotCanvas(QWidget):
                 p.drawLine(QPointF(plot.left(), sy), QPointF(plot.right(), sy))
                 p.drawText(QPointF(plot.right() - 78, sy - 4), f"{lbl} {lim:.0f}°C")
 
-        sx_op = map_pt(self.cfg.sim_iload_a, y_min).x()
-        p.setPen(QPen(QColor("#58a6ff"), 1.5, Qt.DotLine))
-        p.drawLine(QPointF(sx_op, plot.top()), QPointF(sx_op, plot.bottom()))
+        p.setPen(QColor("#58a6ff"))
+        p.setFont(QFont("Monospace", 8, QFont.Bold))
+        op_x = map_pt(self.cfg.sim_iload_a, y_min).x()
+        p.drawLine(QPointF(op_x, plot.top()), QPointF(op_x, plot.bottom()))
+        p.drawText(QPointF(min(op_x + 4, plot.right() - 112), plot.top() + 12),
+                   f"Operating: {self.cfg.sim_iload_a:.2f} A")
 
-        palette = ["#ff7b72", "#79c0ff", "#56d364", "#e3b341", "#d2a8ff", "#ffffff"]
-        lx, ly = plot.left() + 12, plot.top() + 14
-        for idx, (name, ys) in enumerate(self.curves.items()):
-            col = QColor(palette[idx % len(palette)])
+        for name, ys in visible_curves.items():
+            col = self.curve_color(name)
             p.setPen(QPen(col, 2.6 if name == "Board Max" else 1.8))
             pts = [map_pt(x, y) for x, y in zip(self.currents, ys)]
             for a, b in zip(pts[:-1], pts[1:]):
                 p.drawLine(a, b)
-            p.fillRect(QRectF(lx, ly - 6, 12, 4), col)
-            p.setFont(QFont("Monospace", 8, QFont.Bold if name == "Board Max" else QFont.Normal))
-            p.drawText(QPointF(lx + 18, ly), name)
-            ly += 15
 
 
 class SimulationAndProofsTab(QWidget):
@@ -166,7 +208,26 @@ class SimulationAndProofsTab(QWidget):
 
         split = QSplitter(Qt.Horizontal)
         self.canvas = ThermalPlotCanvas(self.cfg)
-        split.addWidget(self.canvas)
+        plot_panel = QWidget()
+        plot_layout = QHBoxLayout(plot_panel)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        plot_layout.addWidget(self.canvas, 3)
+        series_box = QGroupBox("Visible series · value at operating point")
+        series_layout = QVBoxLayout(series_box)
+        series_actions = QHBoxLayout()
+        show_all_button = QPushButton("Show all")
+        hide_all_button = QPushButton("Hide all")
+        show_all_button.clicked.connect(lambda: self._set_all_curves_visible(True))
+        hide_all_button.clicked.connect(lambda: self._set_all_curves_visible(False))
+        series_actions.addWidget(show_all_button)
+        series_actions.addWidget(hide_all_button)
+        series_layout.addLayout(series_actions)
+        self.curve_list = QListWidget()
+        self.curve_list.setMinimumWidth(250)
+        self.curve_list.itemChanged.connect(self._update_visible_curves)
+        series_layout.addWidget(self.curve_list)
+        plot_layout.addWidget(series_box, 2)
+        split.addWidget(plot_panel)
 
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -247,6 +308,7 @@ class SimulationAndProofsTab(QWidget):
         self.runtime_input.setValue(self.cfg.sim_duration_min / 60.0)
         self.sub_cb.setCurrentText(self.cfg.substrate)
         self.canvas.refresh(board)
+        self._refresh_curve_list()
         if not board:
             self.proofs_view.clear()
             return
@@ -254,3 +316,45 @@ class SimulationAndProofsTab(QWidget):
         for title, formula, subst in board.proofs:
             lines.append(f"=== {title} ===\n  Formula: {formula}\n  Result : {subst}\n")
         self.proofs_view.setPlainText("\n".join(lines))
+
+    def _refresh_curve_list(self):
+        selected = self.canvas.visible_curves
+        self.curve_list.blockSignals(True)
+        self.curve_list.clear()
+        for name in self.canvas.curves:
+            temperature = self.canvas.operating_value(name)
+            if name == "Board Max":
+                label = f"Board maximum — {temperature:.2f} °C" if temperature is not None else name
+            else:
+                comp = self.board.components.get(name) if self.board else None
+                if comp:
+                    label = f"{comp.ref} — {comp.value} ({comp.category}) — {temperature:.2f} °C"
+                else:
+                    label = f"{name} — {temperature:.2f} °C" if temperature is not None else name
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, name)
+            item.setForeground(self.canvas.curve_color(name))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked
+                if selected is None or name in selected
+                else Qt.CheckState.Unchecked
+            )
+            self.curve_list.addItem(item)
+        self.curve_list.blockSignals(False)
+
+    def _update_visible_curves(self, _item: QListWidgetItem | None = None):
+        names = {
+            self.curve_list.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(self.curve_list.count())
+            if self.curve_list.item(index).checkState() == Qt.CheckState.Checked
+        }
+        self.canvas.set_visible_curves(names)
+
+    def _set_all_curves_visible(self, visible: bool):
+        state = Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked
+        self.curve_list.blockSignals(True)
+        for index in range(self.curve_list.count()):
+            self.curve_list.item(index).setCheckState(state)
+        self.curve_list.blockSignals(False)
+        self._update_visible_curves()

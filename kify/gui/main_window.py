@@ -24,9 +24,11 @@ from ..netlist import (
 )
 from ..physics import scaled_comp_power
 from ..profiles import ProfileComparison, SimulationProfileStore, compare_profiles
+from ..report import build_report_html, calculate_board_score, write_report_pdf
 from ..simulation import SimulationCache, SimulationSnapshot, run_board_simulation
 from ..spice import run_ngspice_simulation
 from ..signal_sim import (
+    PacketTraceReport,
     StressEvent,
     classify_net,
     simulated_net_current_a,
@@ -100,6 +102,7 @@ class MainWindow(QMainWindow):
         self.board: BoardModel | None = None
         self.results: list[CheckResult] = []
         self.stress_events: list[StressEvent] = []
+        self.latest_signal_report: PacketTraceReport | None = None
         self.schematic_netlist: SchematicNetlist | None = None
         self.layer_checks: dict[str, QCheckBox] = {}
         self.profile_store: SimulationProfileStore | None = None
@@ -129,6 +132,7 @@ class MainWindow(QMainWindow):
 
         m_exp = mb.addMenu("&Export")
         for label, fn in (
+            ("Export Board Summary (PDF)", self.export_pdf),
             ("Export Report + Proofs (Markdown .md)", self.export_md),
             ("Export Report (CSV)", self.export_csv),
             ("Export 2D PCB View (PNG)", lambda: self._export_widget_png(self.board_2d, "kify_2d.png")),
@@ -173,6 +177,10 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         b_cfg = QPushButton("Settings"); b_cfg.clicked.connect(self.open_settings); tb.addWidget(b_cfg)
         self.lbl_summary = QLabel("No board loaded")
+        self.lbl_summary.setToolTip(
+            "Heuristic board screening score (0–100), based on failed checks, warnings, "
+            "stress events, and temperature above the warning limit. Not a certification."
+        )
         self.lbl_summary.setStyleSheet("padding: 4px 10px; font-weight: bold;")
         tb.addWidget(self.lbl_summary)
 
@@ -577,6 +585,7 @@ class MainWindow(QMainWindow):
         report = simulate_signal_packet(
             self.board, self.cfg, self.signal_protocol_cb.currentText(), self.signal_payload.text().strip()
         )
+        self.latest_signal_report = report
         self.board_2d.packet_nets = report.active_nets
         self.board_2d.update()
         self.signal_report.setPlainText(report.summary_text)
@@ -691,6 +700,8 @@ class MainWindow(QMainWindow):
         try:
             self.board = parse_kicad_pcb(Path(path), self.db, self.cfg)
             self.board_2d.packet_nets.clear()
+            self.latest_signal_report = None
+            self.signal_report.clear()
             self.schematic_netlist = None
             self.netlist_source_label.setText("No schematic netlist imported")
             self.netlist_power_view.clear()
@@ -838,7 +849,13 @@ class MainWindow(QMainWindow):
         n_w = sum(1 for r in self.results if r.severity == "WARN")
         n_f = sum(1 for r in self.results if r.severity == "FAIL")
         tm = self.board.thermal.max_temp_c if self.board.thermal else 0.0
-        self.lbl_summary.setText(f"PASS: {n_p} | WARN: {n_w} | FAIL: {n_f} | Tmax: {tm:.1f}°C")
+        score = calculate_board_score(
+            self.results, self.stress_events, tm, self.cfg.thermal_warn_c
+        )
+        self.lbl_summary.setText(
+            f"PASS: {n_p} | WARN: {n_w} | FAIL: {n_f} | "
+            f"Tmax: {tm:.1f}°C | Score: {score.value}/100 ({score.grade})"
+        )
         bg = "#196c2e" if n_f == 0 and n_w == 0 else ("#9e6a03" if n_f == 0 else "#b62324")
         self.lbl_summary.setStyleSheet(
             f"background: {bg}; color: white; font-weight: bold; padding: 4px 10px; border-radius: 4px;"
@@ -990,6 +1007,39 @@ class MainWindow(QMainWindow):
         if path:
             export_report_markdown(Path(path), self.board, self.cfg, self.results)
             self.status.showMessage(f"Exported Markdown report: {path}", 5000)
+
+    def export_pdf(self):
+        if not self.board:
+            return
+        if self.active_simulation_key:
+            QMessageBox.information(
+                self, "PDF Export", "Wait for the current board simulation to finish before exporting."
+            )
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Board Summary PDF", "KiFy_board_report.pdf", "PDF (*.pdf)"
+        )
+        if not path:
+            return
+        pdf_path = Path(path)
+        if pdf_path.suffix.lower() != ".pdf":
+            pdf_path = pdf_path.with_suffix(".pdf")
+        images = {
+            "board-view": self.board_2d.grab().toImage(),
+            "thermal-plot": self.sim_tab.canvas.grab().toImage(),
+        }
+        try:
+            html, score = build_report_html(
+                self.board, self.cfg, self.results, self.stress_events,
+                images, self.latest_signal_report,
+            )
+            write_report_pdf(pdf_path, html, images)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            QMessageBox.critical(self, "PDF Export Failed", str(exc))
+            return
+        self.status.showMessage(
+            f"Exported board report PDF (score {score.value}/100): {pdf_path}", 7000
+        )
 
     def export_csv(self):
         if not self.board:
