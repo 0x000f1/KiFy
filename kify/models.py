@@ -164,6 +164,12 @@ class BoardModel:
     schematic_net_pintypes: Dict[str, str] = field(default_factory=dict)
     thermal: Optional[ThermalResult] = None
     proofs: List[Tuple[str, str, str]] = field(default_factory=list)
+    project_file_path: str = ""
+    board_thickness_mm: float = 1.6
+    project_design_rules: Dict[str, float] = field(default_factory=dict)
+    project_netclasses: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    project_netclass_assignments: Dict[str, str] = field(default_factory=dict)
+    text_variables: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -202,7 +208,12 @@ def save_project_db(board: BoardModel, cfg, results: List[CheckResult]) -> Path:
     payload = {
         "kify_version": "0.3",
         "pcb_file": Path(board.file_path).name,
+        "project_file": Path(board.project_file_path).name if board.project_file_path else "",
         "config": cfg.to_dict(),
+        "project_design_rules": dict(board.project_design_rules),
+        "project_netclasses": dict(board.project_netclasses),
+        "project_netclass_assignments": dict(board.project_netclass_assignments),
+        "text_variables": dict(board.text_variables),
         "components": comp_overrides,
         "last_summary": {
             "pass": sum(1 for r in results if r.severity == "PASS"),
@@ -223,6 +234,14 @@ def load_project_db(board: BoardModel, cfg) -> bool:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if "config" in payload:
             cfg.update_from_dict(payload["config"])
+        if "project_design_rules" in payload and not board.project_design_rules:
+            board.project_design_rules = dict(payload["project_design_rules"])
+        if "project_netclasses" in payload and not board.project_netclasses:
+            board.project_netclasses = dict(payload["project_netclasses"])
+        if "project_netclass_assignments" in payload and not board.project_netclass_assignments:
+            board.project_netclass_assignments = dict(payload["project_netclass_assignments"])
+        if "text_variables" in payload and not board.text_variables:
+            board.text_variables = dict(payload["text_variables"])
         comp_map = payload.get("components", {})
         for ref, ov in comp_map.items():
             c = board.components.get(ref)

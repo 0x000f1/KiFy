@@ -75,6 +75,8 @@ class SimulationCache:
             "schematic_netlist_source": board.schematic_netlist_source,
             "schematic_net_by_pin": board.schematic_net_by_pin,
             "schematic_net_pintypes": board.schematic_net_pintypes,
+            "project_design_rules": board.project_design_rules,
+            "project_netclass_assignments": board.project_netclass_assignments,
         }
         payload = json.dumps(
             {"board": board_inputs, "config": cfg.to_dict()},

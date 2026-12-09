@@ -54,6 +54,19 @@ class KifyConfig:
     thermal_warn_c: float = 65.0
     thermal_fail_c: float = 85.0
 
+    # Configurable & Simulation-Adaptive Legend Scales
+    legend_thermal_mode: str = "auto"        # "auto" | "limits" | "manual"
+    legend_thermal_min_c: float = 25.0
+    legend_thermal_max_c: float = 55.0
+    legend_current_mode: str = "auto"        # "auto" | "manual"
+    legend_current_min_a_mm2: float = 0.0
+    legend_current_max_a_mm2: float = 20.0
+    legend_impedance_mode: str = "target"    # "target" | "auto" | "manual"
+    legend_impedance_min_ohm: float = 30.0
+    legend_impedance_max_ohm: float = 75.0
+    legend_impedance_tol_pct: float = 15.0
+    legend_flow_min_a: float = 0.10
+
     # Live Operating Point & Runtime (1..100V, 0.1..15A, 1..600 min / 10h)
     sim_vin_v: float = 24.0
     sim_iload_a: float = 5.0
@@ -97,6 +110,53 @@ class KifyConfig:
     def effective_k_th(self) -> float:
         sub = PCB_SUBSTRATES.get(self.substrate)
         return float(sub["k_th"]) if sub else self.custom_k_th
+
+    def resolve_thermal_legend_range(self, board=None) -> tuple[float, float]:
+        if self.legend_thermal_mode == "manual":
+            lo = float(self.legend_thermal_min_c)
+            hi = max(lo + 1.0, float(self.legend_thermal_max_c))
+            return lo, hi
+        if self.legend_thermal_mode == "limits":
+            lo = float(self.ambient_temp_c)
+            hi = max(lo + 5.0, float(self.thermal_fail_c))
+            return lo, hi
+        if board is not None and getattr(board, "thermal", None) is not None:
+            lo = float(board.thermal.min_temp_c)
+            hi = float(board.thermal.max_temp_c)
+            if hi - lo < 1.0:
+                hi = lo + 1.0
+            return lo, hi
+        lo = float(self.ambient_temp_c)
+        hi = max(lo + 5.0, float(self.legend_thermal_max_c))
+        return lo, hi
+
+    def resolve_current_legend_range(self, board=None) -> tuple[float, float]:
+        if self.legend_current_mode == "manual":
+            lo = max(0.0, float(self.legend_current_min_a_mm2))
+            hi = max(lo + 0.5, float(self.legend_current_max_a_mm2))
+            return lo, hi
+        if board is not None and getattr(board, "tracks", None):
+            densities = [float(t.current_density_a_mm2) for t in board.tracks]
+            hi = max(densities) if densities else 1.0
+            return 0.0, max(0.5, hi)
+        return 0.0, max(0.5, float(self.legend_current_max_a_mm2))
+
+    def resolve_impedance_legend_range(self, board=None) -> tuple[float, float]:
+        if self.legend_impedance_mode == "manual":
+            lo = max(1.0, float(self.legend_impedance_min_ohm))
+            hi = max(lo + 1.0, float(self.legend_impedance_max_ohm))
+            return lo, hi
+        if self.legend_impedance_mode == "auto" and board is not None and getattr(board, "tracks", None):
+            vals = [float(t.impedance_ohm) for t in board.tracks]
+            if vals:
+                lo, hi = min(vals), max(vals)
+                if hi - lo < 1.0:
+                    lo = max(1.0, lo - 2.5)
+                    hi = hi + 2.5
+                return lo, hi
+        target = max(5.0, float(self.target_impedance_ohm))
+        tol = max(1.0, float(self.legend_impedance_tol_pct)) / 100.0
+        return target * max(0.2, 1.0 - 2.5 * tol), target * (1.0 + 2.5 * tol)
 
     def to_dict(self) -> dict:
         return asdict(self)

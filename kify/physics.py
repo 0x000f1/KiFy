@@ -1,4 +1,6 @@
+import ast
 import math
+import operator
 from typing import Dict, List, Tuple
 
 from .config import KifyConfig
@@ -6,7 +8,57 @@ from .models import BoardModel, ThermalResult
 from .signal_sim import simulated_net_current_a
 
 CU_RESISTIVITY_OHM_MM = 1.68e-5
-_SAFE_MATH = {"sqrt": math.sqrt, "log": math.log, "log10": math.log10, "pi": math.pi, "abs": abs, "min": min, "max": max}
+_SAFE_MATH = {
+    "sqrt": math.sqrt,
+    "log": math.log,
+    "log10": math.log10,
+    "exp": math.exp,
+    "sin": math.sin,
+    "cos": math.cos,
+    "tan": math.tan,
+    "pi": math.pi,
+    "e": math.e,
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "pow": pow,
+}
+_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_ast_node(node: ast.AST, ns: Dict[str, object]) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, ns)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in ns and isinstance(ns[node.id], (int, float)):
+            return float(ns[node.id])
+        raise ValueError(f"Unknown symbol: {node.id}")
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
+        return float(_UNARY_OPS[type(node.op)](_eval_ast_node(node.operand, ns)))
+    if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
+        left = _eval_ast_node(node.left, ns)
+        right = _eval_ast_node(node.right, ns)
+        return float(_BIN_OPS[type(node.op)](left, right))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        fn = ns.get(node.func.id)
+        if callable(fn):
+            args = [_eval_ast_node(arg, ns) for arg in node.args]
+            return float(fn(*args))
+    raise ValueError("Unsupported formula construct")
 
 
 def _point_in_polygon(x: float, y: float, points: List[Tuple[float, float]]) -> bool:
@@ -23,7 +75,8 @@ def _point_in_polygon(x: float, y: float, points: List[Tuple[float, float]]) -> 
 def safe_eval_formula(expr: str, env: dict, fallback: float) -> float:
     try:
         ns = {**_SAFE_MATH, **env}
-        val = float(eval(expr, {"__builtins__": {}}, ns))
+        tree = ast.parse(expr.strip(), mode="eval")
+        val = _eval_ast_node(tree, ns)
         return val if math.isfinite(val) else fallback
     except Exception:
         return fallback
@@ -251,21 +304,24 @@ def compute_thermal_sweep(board: BoardModel, cfg: KifyConfig, currents: List[flo
     t_amb = cfg.ambient_temp_c
     tf = transient_thermal_factor(cfg.sim_duration_min)
     rth_scale = 1.0 / (0.65 + 0.35 * (cfg.effective_k_th() / 0.35))
-    cands = [c for c in board.components.values() if c.category in ("buck_regulator", "mosfet", "shunt_resistor", "mcu", "schottky_diode", "tvs_diode")]
+    cands = [
+        c for c in board.components.values()
+        if c.category in ("buck_regulator", "mosfet", "shunt_resistor", "mcu", "schottky_diode", "tvs_diode")
+    ]
     cands.sort(key=lambda c: scaled_comp_power(c, cfg.sim_vin_v, cfg.sim_iload_a), reverse=True)
-    tracked = cands
 
-    curves: Dict[str, List[float]] = {c.ref: [] for c in tracked}
+    curves: Dict[str, List[float]] = {c.ref: [] for c in cands}
     curves["Board Max"] = []
     for i_val in currents:
         peak = t_amb
-        for c in tracked:
+        for c in cands:
             p_w = scaled_comp_power(c, cfg.sim_vin_v, i_val)
-            rth = 18.0 * rth_scale
+            rth = c.thermal_resistance_c_per_w if c.thermal_resistance_c_per_w is not None else (18.0 * rth_scale)
             if board.thermal and c.ref in board.thermal.comp_temps:
                 p_cur = scaled_comp_power(c, cfg.sim_vin_v, cfg.sim_iload_a)
                 if p_cur > 0.05:
-                    rth = max(6.0, (board.thermal.comp_temps[c.ref] - t_amb) / max(0.1, tf) / p_cur)
+                    rth_board = max(6.0, (board.thermal.comp_temps[c.ref] - t_amb) / max(0.1, tf) / p_cur)
+                    rth = rth_board + (c.thermal_resistance_c_per_w or 0.0)
             t_c = t_amb + p_w * rth * tf
             curves[c.ref].append(t_c)
             peak = max(peak, t_c)
