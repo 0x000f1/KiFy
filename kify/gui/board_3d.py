@@ -24,6 +24,7 @@ class Board3DWidget(QWidget):
         self.render_mode: str = "3D Standard"
         self.explode_mm: float = 0.0
         self.selected_ref: Optional[str] = None
+        self.highlighted_net: Optional[str] = None
 
         self.yaw: float = -35.0
         self.pitch: float = 52.0
@@ -69,7 +70,7 @@ class Board3DWidget(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             pos = event.position()
-            if not self._legend_rect.isNull() and self._legend_rect.contains(pos):
+            if self._legend_rect.contains(pos):
                 self.legendConfigureRequested.emit()
                 return
             for poly, comp in reversed(self._hit_polys):
@@ -96,7 +97,7 @@ class Board3DWidget(QWidget):
             self._last_pos = pos
             self.update()
             return
-        if not self._legend_rect.isNull() and self._legend_rect.contains(pos):
+        if self._legend_rect.contains(pos):
             self.setCursor(Qt.PointingHandCursor)
             return
         self.setCursor(Qt.ArrowCursor)
@@ -126,10 +127,9 @@ class Board3DWidget(QWidget):
         p.fillRect(self.rect(), QColor("#0b0e14"))
         self._hit_polys.clear()
         if not self.board:
-            self._legend_rect = QRectF()
             p.setPen(QColor("#6e7681"))
             p.setFont(QFont("Sans", 13))
-            p.drawText(self.rect(), Qt.AlignCenter, "Open a .kicad_pro or .kicad_pcb file to render 3D View")
+            p.drawText(self.rect(), Qt.AlignCenter, "Open a .kicad_pro or .kicad_pcb file to render 3D & Exploded Multi-Layer View")
             return
 
         layers = self.board.copper_layers
@@ -160,15 +160,22 @@ class Board3DWidget(QWidget):
             p.setPen(QPen(QColor(self.cfg.layer_colors.get(lname, "#94a3b8")), 1.6))
             p.drawPolygon(QPolygonF(corners))
 
+            # Full-vertex OddEvenFill copper zones so KiCad keyhole cutouts render cleanly without diagonal artifacts
             if self.cfg.show_zones:
-                zc = QColor(self.cfg.layer_colors.get(lname, "#64748b"))
-                zc.setAlpha(65)
-                p.setBrush(QBrush(zc))
+                base_zc = QColor(self.cfg.layer_colors.get(lname, "#64748b"))
                 p.setPen(Qt.NoPen)
                 for zn in self.board.zones:
                     if zn.layer == lname and len(zn.points) >= 3:
-                        step = max(1, len(zn.points) // 120)
-                        p.drawPolygon(QPolygonF([self._project(x, y, z + 0.02) for x, y in zn.points[::step]]))
+                        hi = bool(self.highlighted_net and zn.net == self.highlighted_net)
+                        if hi:
+                            zc = QColor("#ffef5a")
+                            zc.setAlpha(165)
+                        else:
+                            zc = QColor(base_zc)
+                            zc.setAlpha(28 if self.highlighted_net else 72)
+                        p.setBrush(QBrush(zc))
+                        poly = QPolygonF([self._project(x, y, z + 0.02) for x, y in zn.points])
+                        p.drawPolygon(poly, Qt.OddEvenFill)
 
             if self.explode_mm > 1.0:
                 p.setPen(QColor(self.cfg.layer_colors.get(lname, "#e6edf3")))
@@ -182,7 +189,9 @@ class Board3DWidget(QWidget):
             for tr in self.board.tracks:
                 if tr.layer != lname:
                     continue
-                if self.render_mode == "3D Impedance":
+                if self.highlighted_net and tr.net == self.highlighted_net:
+                    c = QColor("#ffef5a")
+                elif self.render_mode == "3D Impedance":
                     if self.cfg.legend_impedance_mode == "target":
                         c = impedance_color(
                             tr.impedance_ohm,
@@ -190,12 +199,17 @@ class Board3DWidget(QWidget):
                             self.cfg.legend_impedance_tol_pct,
                         )
                     else:
-                        c = impedance_color(tr.impedance_ohm, self.cfg.target_impedance_ohm, z_min=z_lo, z_max=z_hi)
+                        c = impedance_color(
+                            tr.impedance_ohm,
+                            self.cfg.target_impedance_ohm,
+                            z_min=z_lo,
+                            z_max=z_hi,
+                        )
                 elif self.render_mode == "3D Thermal":
                     c = thermal_color(self.cfg.ambient_temp_c + tr.temp_rise_c, t_lo, t_hi)
                 else:
                     c = QColor(self.cfg.layer_colors.get(lname, "#cbd5e1"))
-                c.setAlpha(215)
+                c.setAlpha(45 if (self.highlighted_net and tr.net != self.highlighted_net) else 220)
                 p.setPen(QPen(c, max(1.0, tr.width_mm * self.zoom * 0.75)))
                 p1, p2 = self._project(tr.start[0], tr.start[1], z + 0.05), self._project(tr.end[0], tr.end[1], z + 0.05)
                 p.drawLine(p1, p2)
@@ -265,14 +279,18 @@ class Board3DWidget(QWidget):
         if self.render_mode == "3D Impedance":
             target = self.cfg.target_impedance_ohm
             if self.cfg.legend_impedance_mode == "target":
-                tol_pct = self.cfg.legend_impedance_tol_pct
-                tol = tol_pct / 100.0
+                tol = self.cfg.legend_impedance_tol_pct / 100.0
                 entries = [
-                    (impedance_color(target * (1.0 - 2.6 * tol), target, tol_pct), f"Low < {target * (1.0 - 2.5 * tol):.1f} Ω"),
-                    (impedance_color(target * (1.0 - 1.5 * tol), target, tol_pct), f"Below {target * (1.0 - 2.5 * tol):.1f}–{target * (1.0 - tol):.1f} Ω"),
-                    (impedance_color(target, target, tol_pct), f"Target {target:.1f} Ω ±{tol_pct:.0f}%"),
-                    (impedance_color(target * (1.0 + 1.5 * tol), target, tol_pct), f"Above {target * (1.0 + tol):.1f}–{target * (1.0 + 2.8 * tol):.1f} Ω"),
-                    (impedance_color(target * (1.0 + 3.0 * tol), target, tol_pct), f"High > {target * (1.0 + 2.8 * tol):.1f} Ω"),
+                    (impedance_color(target * (1.0 - 2.6 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Low < {target * (1.0 - 2.5 * tol):.1f} Ω"),
+                    (impedance_color(target * (1.0 - 1.5 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Below {target * (1.0 - 2.5 * tol):.1f}–{target * (1.0 - tol):.1f} Ω"),
+                    (impedance_color(target, target, self.cfg.legend_impedance_tol_pct),
+                     f"Target {target:.1f} Ω ±{self.cfg.legend_impedance_tol_pct:.0f}%"),
+                    (impedance_color(target * (1.0 + 1.5 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Above {target * (1.0 + tol):.1f}–{target * (1.0 + 2.8 * tol):.1f} Ω"),
+                    (impedance_color(target * (1.0 + 3.0 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"High > {target * (1.0 + 2.8 * tol):.1f} Ω"),
                 ]
             else:
                 z_lo, z_hi = self.cfg.resolve_impedance_legend_range(self.board)
@@ -281,21 +299,19 @@ class Board3DWidget(QWidget):
                     (impedance_color(z_lo + i * step, target, z_min=z_lo, z_max=z_hi), f"{z_lo + i * step:.1f} Ω")
                     for i in range(5)
                 ]
-            title = f"Z₀ ({self.cfg.legend_impedance_mode})"
+            title = f"Z₀ ({self.cfg.legend_impedance_mode}, Ω)"
         elif self.render_mode == "3D Thermal":
             low, high = self.cfg.resolve_thermal_legend_range(self.board)
-            q1 = low + 0.33 * (high - low)
-            q2 = low + 0.67 * (high - low)
+            mid = (low + high) / 2.0
             entries = [
                 (thermal_color(low, low, high), f"{low:.1f} °C (min)"),
-                (thermal_color(q1, low, high), f"{q1:.1f} °C"),
-                (thermal_color(q2, low, high), f"{q2:.1f} °C"),
+                (thermal_color(mid, low, high), f"{mid:.1f} °C"),
                 (thermal_color(high, low, high), f"{high:.1f} °C (peak)"),
             ]
-            title = f"Temp ({self.cfg.legend_thermal_mode})"
+            title = f"Temp ({self.cfg.legend_thermal_mode}, °C)"
         elif self.render_mode == "3D Current Flow":
             entries = [
-                (QColor("#ffe66d"), f"Current ≥ {self.cfg.legend_flow_min_a:.2f} A"),
+                (QColor("#ffe66d"), f"Animated >= {self.cfg.legend_flow_min_a:.2f} A"),
                 (QColor("#94a3b8"), "Copper route"),
             ]
             title = "Current flow"
@@ -307,8 +323,8 @@ class Board3DWidget(QWidget):
             ] if self.board else []
             title = "Visible copper layers"
 
-        width = 264
-        height = 28 + 19 * len(entries)
+        width = 270
+        height = 30 + 19 * len(entries)
         x = max(8, self.width() - width - 10)
         y = 78
         self._legend_rect = QRectF(x, y, width, height)
@@ -319,16 +335,16 @@ class Board3DWidget(QWidget):
         painter.setPen(QColor("#e6edf3"))
         painter.setFont(QFont("Sans", 8, QFont.Weight.Bold))
         painter.drawText(
-            QRectF(x + 9, y + 5, width - 54, 18),
+            QRectF(x + 9, y + 5, width - 58, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             title,
         )
         painter.setPen(QColor("#58a6ff"))
         painter.setFont(QFont("Monospace", 7, QFont.Weight.Bold))
         painter.drawText(
-            QRectF(x + width - 48, y + 5, 40, 18),
+            QRectF(x + width - 52, y + 5, 44, 18),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            "[Edit]",
+            "[Scale]",
         )
         painter.setFont(QFont("Monospace", 8))
         for index, (color, label) in enumerate(entries):
@@ -351,12 +367,8 @@ class Board3DWidget(QWidget):
         t = [self._project(x0, y0, z1), self._project(x1, y0, z1), self._project(x1, y1, z1), self._project(x0, y1, z1)]
 
         if self.render_mode == "3D Thermal" and self.board and self.board.thermal:
-            t_min, t_max = self.cfg.resolve_thermal_legend_range(self.board)
-            body_c = thermal_color(
-                self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c),
-                t_min,
-                t_max,
-            )
+            t_lo, t_hi = self.cfg.resolve_thermal_legend_range(self.board)
+            body_c = thermal_color(self.board.thermal.comp_temps.get(comp.ref, self.cfg.ambient_temp_c), t_lo, t_hi)
         elif comp.category == "connector":
             body_c = QColor("#2c3e50")
         elif comp.category == "mcu":

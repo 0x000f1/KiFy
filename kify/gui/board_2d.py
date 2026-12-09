@@ -52,13 +52,61 @@ class Board2DWidget(QWidget):
 
     def set_data(self, board: BoardModel, results: List[CheckResult], stress_events: List[StressEvent]):
         self.board, self.results, self.stress_events = board, results, stress_events
-        # Pre-build exact world-space QPolygonF cache for 60 FPS distortion-free copper zones
         self._zone_cache.clear()
         for z in board.zones:
             poly = QPolygonF([QPointF(x, y) for x, y in z.points])
             self._zone_cache.append((z.layer, z.net, poly, poly.boundingRect()))
         self.refresh_overlays()
         self.fit_board()
+
+    def focus_component(self, ref: str) -> bool:
+        """Selects and centers a component in the 2D viewport for cross-probing."""
+        if not self.board or ref not in self.board.components:
+            return False
+        comp = self.board.components[ref]
+        comp.visible = True
+        self.visible_layers.add(comp.layer)
+        self.active_layer = comp.layer
+        self.selected_ref = ref
+        self.zoom = max(self.zoom, 18.0)
+        cx, cy = comp.center_x, comp.center_y
+        if self.flip_bottom:
+            bcx = self.board.outline.min_x + self.board.outline.width / 2.0
+            cx = 2.0 * bcx - cx
+        self.pan_x = self.width() / 2.0 - cx * self.zoom
+        self.pan_y = self.height() / 2.0 - cy * self.zoom
+        self.componentInspected.emit(comp)
+        self.update()
+        return True
+
+    def focus_net(self, net: str) -> bool:
+        """Highlights and centers on all copper segments/pads belonging to a net."""
+        if not self.board or not net:
+            return False
+        xs: list[float] = []
+        ys: list[float] = []
+        for tr in self.board.tracks:
+            if tr.net == net:
+                xs.extend([tr.start[0], tr.end[0]])
+                ys.extend([tr.start[1], tr.end[1]])
+        for comp in self.board.components.values():
+            for pin in comp.pins:
+                if pin.net == net:
+                    xs.append(pin.x)
+                    ys.append(pin.y)
+        self.highlighted_net = net
+        if xs and ys:
+            cx = 0.5 * (min(xs) + max(xs))
+            cy = 0.5 * (min(ys) + max(ys))
+            span = max(8.0, max(max(xs) - min(xs), max(ys) - min(ys)) * 1.4)
+            self.zoom = max(6.0, min(32.0, min(self.width(), self.height()) / span))
+            if self.flip_bottom:
+                bcx = self.board.outline.min_x + self.board.outline.width / 2.0
+                cx = 2.0 * bcx - cx
+            self.pan_x = self.width() / 2.0 - cx * self.zoom
+            self.pan_y = self.height() / 2.0 - cy * self.zoom
+        self.update()
+        return True
 
     def refresh_overlays(self):
         self._status_by_ref.clear()
@@ -136,7 +184,7 @@ class Board2DWidget(QWidget):
             self._last_pos = event.position()
             self.setCursor(Qt.ClosedHandCursor)
         elif event.button() == Qt.LeftButton:
-            if not self._legend_rect.isNull() and self._legend_rect.contains(event.position()):
+            if self._legend_rect.contains(event.position()):
                 self.legendConfigureRequested.emit()
                 return
             wx, wy = self._s2w(event.position())
@@ -152,10 +200,7 @@ class Board2DWidget(QWidget):
 
     def mouseReleaseEvent(self, event):
         self._panning = False
-        if not self._legend_rect.isNull() and self._legend_rect.contains(event.position()):
-            self.setCursor(Qt.PointingHandCursor)
-        else:
-            self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.ArrowCursor)
 
     def mouseMoveEvent(self, event):
         pos = event.position()
@@ -167,7 +212,7 @@ class Board2DWidget(QWidget):
             self._last_pos = pos
             self.update()
             return
-        if not self._legend_rect.isNull() and self._legend_rect.contains(pos):
+        if self._legend_rect.contains(pos):
             self.setCursor(Qt.PointingHandCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
@@ -186,7 +231,6 @@ class Board2DWidget(QWidget):
     def _hit_component(self, wx: float, wy: float) -> Optional[Component]:
         if not self.board:
             return None
-        # Prioritize components on the currently selected active layer first!
         candidates = [
             c for c in self.board.components.values()
             if c.visible and c.layer in self.visible_layers
@@ -252,11 +296,11 @@ class Board2DWidget(QWidget):
     def _power_flow_color(self, net: str) -> QColor:
         u = net.upper()
         if any(k in u for k in ("V_IN", "V_PROT", "F1", "Q1", "D3", "D5")):
-            return QColor("#ff595e")  # High-power 24V / VIN bus (Red)
+            return QColor("#ff595e")
         if "+5V" in u or "BUCK" in u:
-            return QColor("#ffca3a")  # +5V rail (Amber)
+            return QColor("#ffca3a")
         if "+3.3V" in u:
-            return QColor("#00bbf9")  # +3.3V rail (Cyan)
+            return QColor("#00bbf9")
         net_class = classify_net(net, self.board, self.cfg) if self.board else "SIGNAL"
         if net_class == "POWER_FLAG":
             return QColor("#ff595e")
@@ -264,21 +308,30 @@ class Board2DWidget(QWidget):
             return QColor("#8ac926")
         return QColor("#94a3b8")
 
+    def _is_animated_flow_net(self, net: str) -> bool:
+        if not self.board or not net:
+            return False
+        return simulated_net_current_a(net, self.board, self.cfg) >= self.cfg.legend_flow_min_a
+
     def _legend_entries(self) -> tuple[str, List[tuple[QColor, str]]]:
         mode = self.view_mode
         if mode == "Impedance (Z₀ Ω)":
             target = self.cfg.target_impedance_ohm
             values = [track.impedance_ohm for track in self.board.tracks] if self.board else []
-            bounds = f"{min(values):.1f}–{max(values):.1f} Ω" if values else "no tracks"
+            bounds = f"{min(values):.1f}–{max(values):.1f} Ω" if values else "no track data"
             if self.cfg.legend_impedance_mode == "target":
-                tol_pct = self.cfg.legend_impedance_tol_pct
-                tol = tol_pct / 100.0
-                return f"Z₀ (target) · {bounds}", [
-                    (impedance_color(target * (1.0 - 2.6 * tol), target, tol_pct), f"Low (< {target * (1.0 - 2.5 * tol):.1f} Ω)"),
-                    (impedance_color(target * (1.0 - 1.5 * tol), target, tol_pct), f"Below ({target * (1.0 - 2.5 * tol):.1f}–{target * (1.0 - tol):.1f} Ω)"),
-                    (impedance_color(target, target, tol_pct), f"Target ({target:.1f} Ω ±{tol_pct:.0f}%)"),
-                    (impedance_color(target * (1.0 + 1.5 * tol), target, tol_pct), f"Above ({target * (1.0 + tol):.1f}–{target * (1.0 + 2.8 * tol):.1f} Ω)"),
-                    (impedance_color(target * (1.0 + 3.0 * tol), target, tol_pct), f"High (> {target * (1.0 + 2.8 * tol):.1f} Ω)"),
+                tol = self.cfg.legend_impedance_tol_pct / 100.0
+                return f"Z₀ ({self.cfg.legend_impedance_mode}) · {bounds}", [
+                    (impedance_color(target * (1.0 - 2.6 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Low (< {target * (1.0 - 2.5 * tol):.1f} Ω)"),
+                    (impedance_color(target * (1.0 - 1.5 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Below ({target * (1.0 - 2.5 * tol):.1f}–{target * (1.0 - tol):.1f} Ω)"),
+                    (impedance_color(target, target, self.cfg.legend_impedance_tol_pct),
+                     f"Target ({target:.1f} Ω ±{self.cfg.legend_impedance_tol_pct:.0f}%)"),
+                    (impedance_color(target * (1.0 + 1.5 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"Above ({target * (1.0 + tol):.1f}–{target * (1.0 + 2.8 * tol):.1f} Ω)"),
+                    (impedance_color(target * (1.0 + 3.0 * tol), target, self.cfg.legend_impedance_tol_pct),
+                     f"High (> {target * (1.0 + 2.8 * tol):.1f} Ω)"),
                 ]
             z_lo, z_hi = self.cfg.resolve_impedance_legend_range(self.board)
             step = (z_hi - z_lo) / 4.0
@@ -289,8 +342,8 @@ class Board2DWidget(QWidget):
         if mode == "Current Density":
             j_lo, j_hi = self.cfg.resolve_current_legend_range(self.board)
             step = (j_hi - j_lo) / 3.0
-            return f"J ({self.cfg.legend_current_mode}, A/mm²)", [
-                (thermal_color(j_lo + i * step, j_lo, j_hi), f"{j_lo + i * step:.2f} A/mm²")
+            return f"Current J ({self.cfg.legend_current_mode}, A/mm²)", [
+                (thermal_color(j_lo + i * step, j_lo, j_hi), f"{j_lo + i * step:.2f}")
                 for i in range(4)
             ]
         if mode == "Thermal Heatmap":
@@ -311,7 +364,7 @@ class Board2DWidget(QWidget):
                 (QColor("#8b949e"), "No result"),
             ]
         if mode == "Animated Current Flow":
-            return f"Flow (≥ {self.cfg.legend_flow_min_a:.2f} A)", [
+            return f"Flow (>= {self.cfg.legend_flow_min_a:.2f} A)", [
                 (self._power_flow_color("+V_IN_MAIN"), "+VIN / protected"),
                 (self._power_flow_color("+5V"), "+5 V"),
                 (self._power_flow_color("+3.3V"), "+3.3 V"),
@@ -327,8 +380,8 @@ class Board2DWidget(QWidget):
 
     def _draw_legend(self, painter: QPainter):
         title, entries = self._legend_entries()
-        width = 264
-        height = 28 + 19 * len(entries)
+        width = 270
+        height = 30 + 19 * len(entries)
         x = max(8, self.width() - width - 10)
         y = 10
         self._legend_rect = QRectF(x, y, width, height)
@@ -339,16 +392,16 @@ class Board2DWidget(QWidget):
         painter.setPen(QColor("#e6edf3"))
         painter.setFont(QFont("Sans", 8, QFont.Weight.Bold))
         painter.drawText(
-            QRectF(x + 9, y + 5, width - 54, 18),
+            QRectF(x + 9, y + 5, width - 58, 18),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             title,
         )
         painter.setPen(QColor("#58a6ff"))
         painter.setFont(QFont("Monospace", 7, QFont.Weight.Bold))
         painter.drawText(
-            QRectF(x + width - 48, y + 5, 40, 18),
+            QRectF(x + width - 52, y + 5, 44, 18),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            "[Edit]",
+            "[Scale]",
         )
         painter.setFont(QFont("Monospace", 8))
         for index, (color, label) in enumerate(entries):
@@ -369,7 +422,6 @@ class Board2DWidget(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor("#0d1015"))
         if not self.board:
-            self._legend_rect = QRectF()
             p.setPen(QColor("#6e7681"))
             p.setFont(QFont("Sans", 13))
             p.drawText(self.rect(), Qt.AlignCenter, "Open a .kicad_pro or .kicad_pcb file to begin")
@@ -405,9 +457,9 @@ class Board2DWidget(QWidget):
         draw_order = list(reversed(self.board.copper_layers)) if not self.flip_bottom else list(self.board.copper_layers)
         if self.active_layer in draw_order:
             draw_order.remove(self.active_layer)
-            draw_order.append(self.active_layer)  # Draw active layer on top!
+            draw_order.append(self.active_layer)
 
-        # 3. Exact Distortion-Free Filled Copper Zones (hardware-transformed in world space!)
+        # 3. Exact Distortion-Free Filled Copper Zones
         if self.cfg.show_zones and self._zone_cache:
             z_alpha = int(self.cfg.zone_opacity * 255)
             p.save()
@@ -427,11 +479,7 @@ class Board2DWidget(QWidget):
                     if zlay != layer:
                         continue
                     hi = (self.highlighted_net and znet == self.highlighted_net) or (znet in self.packet_nets)
-                    is_pwr_flow = (
-                        self.view_mode == "Animated Current Flow"
-                        and classify_net(znet, self.board, self.cfg) in ("POWER_FLAG", "GND")
-                        and simulated_net_current_a(znet, self.board, self.cfg) >= self.cfg.legend_flow_min_a
-                    )
+                    is_pwr_flow = (self.view_mode == "Animated Current Flow" and self._is_animated_flow_net(znet))
                     if hi:
                         zc = QColor("#ffef5a"); zc.setAlpha(min(210, z_alpha + 85))
                     elif is_pwr_flow:
@@ -464,10 +512,9 @@ class Board2DWidget(QWidget):
 
         # 4. Multi-Layer Tracks + Current Flow + Packet Animation
         alpha_tr = int(self.cfg.track_opacity * 255)
-        j_lo, j_hi = self.cfg.resolve_current_legend_range(self.board)
         t_lo, t_hi = self.cfg.resolve_thermal_legend_range(self.board)
+        j_lo, j_hi = self.cfg.resolve_current_legend_range(self.board)
         z_lo, z_hi = self.cfg.resolve_impedance_legend_range(self.board)
-
         for layer in draw_order:
             if layer not in self.visible_layers:
                 continue
@@ -485,7 +532,12 @@ class Board2DWidget(QWidget):
                             self.cfg.legend_impedance_tol_pct,
                         )
                     else:
-                        c = impedance_color(tr.impedance_ohm, self.cfg.target_impedance_ohm, z_min=z_lo, z_max=z_hi)
+                        c = impedance_color(
+                            tr.impedance_ohm,
+                            self.cfg.target_impedance_ohm,
+                            z_min=z_lo,
+                            z_max=z_hi,
+                        )
                 elif self.view_mode == "Current Density":
                     c = thermal_color(tr.current_density_a_mm2, j_lo, j_hi)
                 elif self.view_mode == "Thermal Heatmap":
@@ -504,11 +556,7 @@ class Board2DWidget(QWidget):
                 p1, p2 = self._w2s(*tr.start), self._w2s(*tr.end)
                 p.drawLine(p1, p2)
 
-                if (
-                    self.view_mode == "Animated Current Flow"
-                    and classify_net(tr.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
-                    and tr.sim_current_a >= self.cfg.legend_flow_min_a
-                ):
+                if self.view_mode == "Animated Current Flow" and tr.sim_current_a >= self.cfg.legend_flow_min_a:
                     f = self._anim_phase
                     trail_start = max(0.0, f - 0.18)
                     flow_pen = QPen(self._power_flow_color(tr.net).lighter(155), max(2.0, tr.width_mm * self.zoom * 1.6))
@@ -537,11 +585,7 @@ class Board2DWidget(QWidget):
                 elif self.highlighted_net and v.net == self.highlighted_net:
                     vc = QColor("#ffef5a")
                 elif self.view_mode == "Animated Current Flow":
-                    flow_net = (
-                        classify_net(v.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
-                        and simulated_net_current_a(v.net, self.board, self.cfg) >= self.cfg.legend_flow_min_a
-                    )
-                    vc = self._power_flow_color(v.net) if flow_net else QColor("#38414d")
+                    vc = self._power_flow_color(v.net) if self._is_animated_flow_net(v.net) else QColor("#38414d")
                 else:
                     vc = QColor(self.cfg.layer_colors.get("Via", "#c8d1dc"))
                 p.setPen(Qt.NoPen); p.setBrush(QBrush(vc)); p.drawEllipse(pt, r_out, r_out)
@@ -560,7 +604,7 @@ class Board2DWidget(QWidget):
             elif self.cfg.show_silkscreen or self.cfg.show_3d_bodies:
                 sk_c = QColor(self.cfg.layer_colors.get("F.SilkS" if comp.layer == "F.Cu" else "B.SilkS", "#dce6f0"))
                 sk_c.setAlpha(210 if comp.layer == self.active_layer else 120)
-                p.setPen(QPen(QColor("#58a6ff") if comp.ref == self.selected_ref else sk_c, 2.0 if comp.ref == self.selected_ref else 1.1))
+                p.setPen(QPen(QColor("#58a6ff") if comp.ref == self.selected_ref else sk_c, 2.2 if comp.ref == self.selected_ref else 1.1))
                 p.setBrush(QBrush(QColor(22, 27, 34, 155 if self.cfg.show_3d_bodies else 65)))
                 p.drawRect(rect)
 
@@ -573,11 +617,7 @@ class Board2DWidget(QWidget):
                     elif self.highlighted_net and pin.net == self.highlighted_net:
                         pc = QColor("#ffef5a")
                     elif self.view_mode == "Animated Current Flow":
-                        flow_net = (
-                            classify_net(pin.net, self.board, self.cfg) in ("POWER_FLAG", "GND")
-                            and simulated_net_current_a(pin.net, self.board, self.cfg) >= self.cfg.legend_flow_min_a
-                        )
-                        pc = self._power_flow_color(pin.net) if flow_net else QColor("#3a4653")
+                        pc = self._power_flow_color(pin.net) if self._is_animated_flow_net(pin.net) else QColor("#3a4653")
                     else:
                         pc = QColor("#d4af37")
                     p.setPen(Qt.NoPen); p.setBrush(QBrush(pc))
@@ -615,6 +655,15 @@ class Board2DWidget(QWidget):
                 p.setFont(QFont("Monospace", 9, QFont.Bold))
                 p.drawText(hpt + QPointF(10, -4), f"MAX {self.board.thermal.max_temp_c:.1f}°C")
 
+        # 7b. Copper Clearance Markers in Verification Status mode
+        if self.view_mode == "Verification Status" and self.board.clearance_violations:
+            p.setPen(QPen(QColor("#ff7b72"), 2.0, Qt.DashLine))
+            p.setBrush(QBrush(QColor(248, 81, 73, 55)))
+            for viol in self.board.clearance_violations:
+                if viol.layer in self.visible_layers:
+                    vpt = self._w2s(viol.xy[0], viol.xy[1])
+                    p.drawEllipse(vpt, 10.0, 10.0)
+
         self._draw_legend(p)
 
         # 8. Floating Component Hover Card right next to cursor
@@ -639,9 +688,13 @@ class Board2DWidget(QWidget):
                 f"Temp: {tc:.1f} °C (@ {self.cfg.sim_vin_v:.1f}V, {self.cfg.sim_iload_a:.1f}A, {dur})",
                 f"Power: {pw:.3f} W | Power-net I≈{net_i[1]:.2f} A ({net_i[0]}) | Vmax: {c.voltage_rating_v or '-'} V",
             ]
+            if c.measured_temp_c is not None or c.measured_voltage_v is not None:
+                m_t = f"{c.measured_temp_c:.1f}°C" if c.measured_temp_c is not None else "-"
+                m_v = f"{c.measured_voltage_v:.2f}V" if c.measured_voltage_v is not None else "-"
+                lines.append(f"Lab Measured: V={m_v} | T={m_t}")
             if ev:
                 lines.append(f"#{ev.rank} {ev.reason}")
-            tw, th = 290, 17 * len(lines) + 12
+            tw, th = 295, 17 * len(lines) + 12
             tx = min(self.width() - tw - 10, self._hover_pos.x() + 16)
             ty = min(self.height() - th - 10, self._hover_pos.y() + 16)
             p.setBrush(QBrush(QColor(18, 22, 29, 240)))

@@ -15,7 +15,14 @@ from ..config import KifyConfig, NET_CLASSES
 from ..datasheet_db import DatasheetDB
 from ..engine import export_report_csv, export_report_markdown
 from ..kicad_parser import parse_kicad_pcb
-from ..models import BoardModel, CheckResult, Component, load_project_db, save_project_db
+from ..models import (
+    BoardModel,
+    CheckResult,
+    Component,
+    import_measured_csv,
+    load_project_db,
+    save_project_db,
+)
 from ..netlist import (
     SchematicNetlist,
     apply_schematic_netlist,
@@ -125,12 +132,11 @@ class MainWindow(QMainWindow):
         m_file = mb.addMenu("&File")
         a_open = QAction("Open Project / PCB...", self); a_open.setShortcut("Ctrl+O"); a_open.triggered.connect(self.load_pcb)
         a_save = QAction("Save Sidecar KiFy.json", self); a_save.setShortcut("Ctrl+S"); a_save.triggered.connect(self.save_sidecar)
-        a_leg = QAction("Legend Scales...", self); a_leg.triggered.connect(self.open_legend_settings)
+        a_leg = QAction("Legend & Color Scales...", self); a_leg.triggered.connect(self.open_legend_settings)
         a_cfg = QAction("Settings...", self); a_cfg.setShortcut("Ctrl+,"); a_cfg.triggered.connect(self.open_settings)
-        m_file.addActions([a_open, a_save, a_leg, a_cfg])
-        a_netlist = QAction("Import Schematic Netlist...", self)
-        a_netlist.triggered.connect(self.import_schematic_netlist)
-        m_file.addAction(a_netlist)
+        a_netlist = QAction("Import Schematic Netlist...", self); a_netlist.triggered.connect(self.import_schematic_netlist)
+        a_lab_csv = QAction("Import Lab Measurements (CSV)...", self); a_lab_csv.triggered.connect(self.import_lab_measurements)
+        m_file.addActions([a_open, a_save, a_netlist, a_lab_csv, a_leg, a_cfg])
 
         m_exp = mb.addMenu("&Export")
         for label, fn in (
@@ -177,7 +183,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.mode_3d_cb)
 
         tb.addSeparator()
-        b_leg = QPushButton("Legend Scale"); b_leg.clicked.connect(self.open_legend_settings); tb.addWidget(b_leg)
+        b_leg = QPushButton("Legend Scale..."); b_leg.clicked.connect(self.open_legend_settings); tb.addWidget(b_leg)
         b_cfg = QPushButton("Settings"); b_cfg.clicked.connect(self.open_settings); tb.addWidget(b_cfg)
         self.lbl_summary = QLabel("No board loaded")
         self.lbl_summary.setToolTip(
@@ -216,25 +222,46 @@ class MainWindow(QMainWindow):
         self.sim_tab = SimulationAndProofsTab(self.cfg)
         self.sim_tab.simulationChanged.connect(self.run_all)
         self.sim_tab.exportPlotRequested.connect(lambda: self._export_widget_png(self.sim_tab.canvas, "kify_thermal_plot.png"))
+        self.sim_tab.canvas.componentHovered.connect(self._update_inspector)
         self.tabs.addTab(self.sim_tab, "3. Simulation, Plots & Proofs")
 
         w_comp = QWidget()
         v_comp = QVBoxLayout(w_comp)
+        comp_bar = QHBoxLayout()
         self.comp_filter = QLineEdit()
-        self.comp_filter.setPlaceholderText("Filter Ref, Value, Category, Net... (Double-click to edit overrides & Pin Roles)")
+        self.comp_filter.setPlaceholderText("Filter Ref, Value, Category, Net... (Click=Locate, Double-click=Edit)")
         self.comp_filter.textChanged.connect(self._populate_components)
-        v_comp.addWidget(self.comp_filter)
-        self.comp_table = QTableWidget(0, 9)
+        comp_bar.addWidget(self.comp_filter, 1)
+        b_locate_comp = QPushButton("Locate Selected on PCB")
+        b_locate_comp.clicked.connect(self._locate_selected_component)
+        comp_bar.addWidget(b_locate_comp)
+        b_import_lab = QPushButton("Import Lab CSV...")
+        b_import_lab.clicked.connect(self.import_lab_measurements)
+        comp_bar.addWidget(b_import_lab)
+        v_comp.addLayout(comp_bar)
+        self.comp_table = QTableWidget(0, 10)
         self.comp_table.setAlternatingRowColors(True)
-        self.comp_table.setHorizontalHeaderLabels(["Vis", "Ref", "Value", "Category", "Vmax", "P_sim (W)", "T_sim (°C)", "Layer", "Pins"])
+        self.comp_table.setHorizontalHeaderLabels(["Vis", "Ref", "Value", "Category", "Vmax", "P_sim (W)", "T_sim (°C)", "Lab V / T", "Layer", "Pins"])
+        self.comp_table.cellClicked.connect(self._on_comp_table_clicked)
         self.comp_table.cellDoubleClicked.connect(self._open_comp_inspector)
         v_comp.addWidget(self.comp_table)
         self.tabs.addTab(w_comp, "4. Components & Pins")
 
+        w_res = QWidget()
+        v_res = QVBoxLayout(w_res)
+        res_bar = QHBoxLayout()
+        res_bar.addWidget(QLabel("Double-click any row to jump to the target component or net in the 2D PCB view."))
+        res_bar.addStretch()
+        b_locate_res = QPushButton("Locate Target on PCB")
+        b_locate_res.clicked.connect(self._locate_selected_result)
+        res_bar.addWidget(b_locate_res)
+        v_res.addLayout(res_bar)
         self.res_table = QTableWidget(0, 6)
         self.res_table.setAlternatingRowColors(True)
         self.res_table.setHorizontalHeaderLabels(["Status", "Rule", "Target", "Check", "Measured", "Expected / Details"])
-        self.tabs.addTab(self.res_table, "5. Verification Report")
+        self.res_table.cellDoubleClicked.connect(lambda row, _col: self._cross_probe_result_row(row))
+        v_res.addWidget(self.res_table)
+        self.tabs.addTab(w_res, "5. Verification Report")
 
         w_signal = QWidget()
         v_signal = QVBoxLayout(w_signal)
@@ -262,6 +289,7 @@ class MainWindow(QMainWindow):
         self.stress_table = QTableWidget(0, 4)
         self.stress_table.setHorizontalHeaderLabels(["Order*", "Component", "Severity", "Estimated trigger"])
         self.stress_table.setAlternatingRowColors(True)
+        self.stress_table.cellDoubleClicked.connect(lambda row, _col: self._cross_probe_stress_row(row))
         v_signal.addWidget(self.stress_table, 1)
         v_signal.addWidget(QLabel(
             "*Approximate screening only. Voltage thresholds are comparable only for voltage-driven failures; "
@@ -290,6 +318,7 @@ class MainWindow(QMainWindow):
             ["Status", "Reference / Pin", "Schematic Net", "PCB Net", "Details"]
         )
         self.netlist_diff_table.setAlternatingRowColors(True)
+        self.netlist_diff_table.cellDoubleClicked.connect(lambda row, _col: self._cross_probe_netlist_row(row))
         v_netlist.addWidget(self.netlist_diff_table, 1)
         self.tabs.addTab(w_netlist, "7. Schematic Netlist")
 
@@ -403,12 +432,12 @@ class MainWindow(QMainWindow):
         self.insp_text.setReadOnly(True)
         self.insp_text.setMaximumHeight(240)
         self.insp_text.setStyleSheet("font-family: Monospace; font-size: 11px;")
-        self.insp_text.setPlainText("Hover or click any component in 2D / 3D to inspect temperature, power, ratings & full pinout.")
+        self.insp_text.setPlainText("Hover or click any component in 2D / 3D / Plot to inspect temperature, power, ratings & full pinout.")
         dock_insp.setWidget(self.insp_text)
         self.addDockWidget(Qt.RightDockWidgetArea, dock_insp)
 
         self.status = QStatusBar(); self.setStatusBar(self.status)
-        self.status.showMessage("Ready — Scroll=Zoom, Middle/Right Drag=Pan, Left Click=Inspect, Click Legend=Scale")
+        self.status.showMessage("Ready — Open .kicad_pro or .kicad_pcb | Click Legend to configure scale")
 
     def _on_grid_changed(self, text: str):
         try:
@@ -441,12 +470,18 @@ class MainWindow(QMainWindow):
             key=lambda item: item[1],
             default=("signal", 0.02),
         )
+        lab_line = ""
+        if comp.measured_voltage_v is not None or comp.measured_temp_c is not None:
+            lv = f"{comp.measured_voltage_v:.2f} V" if comp.measured_voltage_v is not None else "-"
+            lt = f"{comp.measured_temp_c:.1f} °C" if comp.measured_temp_c is not None else "-"
+            lab_line = f"Lab Meas : V={lv}  |  T={lt}\n"
         pins = "\n".join(f"  Pin {p.number:>2s} ({p.name or '-'}) [{p.role}] -> {p.net or 'NC'}" for p in comp.pins[:16])
         more = f"\n  ... +{len(comp.pins)-16} more pins" if len(comp.pins) > 16 else ""
         self.insp_text.setPlainText(
             f"{comp.ref}  —  {comp.value}\n"
             f"Category : {comp.category}  |  Layer: {comp.layer}\n"
             f"Sim Temp : {t_c:.1f} °C  |  Power: {p_w:.3f} W  |  Power-net I≈{net_i[1]:.2f} A ({net_i[0]})\n"
+            f"{lab_line}"
             f"{junction_line}  |  Rθ={comp.thermal_resistance_c_per_w or '-'} °C/W  |  Tj max={comp.max_junction_temp_c or '-'} °C\n"
             f"Operating: Vin={self.cfg.sim_vin_v:.1f} V, Iload={self.cfg.sim_iload_a:.1f} A, "
             f"runtime={self.cfg.sim_duration_min / 60.0:.1f} h\n"
@@ -564,10 +599,13 @@ class MainWindow(QMainWindow):
 
     def _select_net(self, item: QListWidgetItem):
         net = item.text()
-        self.board_2d.highlighted_net = None if net == "(None)" else net
+        target = None if net == "(None)" else net
+        self.board_2d.highlighted_net = target
+        self.board_3d.highlighted_net = target
         self.board_2d.update()
-        if net != "(None)":
-            self.net_class_cb.setCurrentText(self.cfg.net_classes.get(net, "AUTO"))
+        self.board_3d.update()
+        if target is not None:
+            self.net_class_cb.setCurrentText(self.cfg.net_classes.get(target, "AUTO"))
 
     def _assign_net_class(self):
         selected = self.net_list.currentItem()
@@ -595,6 +633,34 @@ class MainWindow(QMainWindow):
         self.board_2d.update()
         self.signal_report.setPlainText(report.summary_text)
         self.status.showMessage(f"Static {report.protocol} check: {report.rx_status}", 5000)
+
+    def import_lab_measurements(self):
+        if not self.board:
+            QMessageBox.information(self, "Lab Measurements", "Open a project or PCB before importing lab measurements.")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Lab Measurements CSV",
+            "",
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            updated = import_measured_csv(self.board, Path(path))
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "CSV Import Failed", str(exc))
+            return
+        if updated == 0:
+            QMessageBox.warning(
+                self,
+                "No Matching Components",
+                "No matching component references were found. Expected CSV headers: ref,voltage_v,temp_c",
+            )
+            return
+        self.run_all()
+        self.save_sidecar()
+        self.status.showMessage(f"Imported lab measurements for {updated} component(s).", 6000)
 
     def import_schematic_netlist(self):
         if not self.board:
@@ -634,15 +700,23 @@ class MainWindow(QMainWindow):
                 if any(pin.net == net for pin in comp.pins)
             })
             voltage_text = f"{voltage:.2f} V" if voltage is not None else "voltage unknown"
+            drop_text = f", IR drop={self.board.rail_ir_drop_v[net]*1000:.1f} mV" if net in self.board.rail_ir_drop_v else ""
             rails.append(
-                f"{net}: {voltage_text}, configured current≈{current:.2f} A, "
+                f"{net}: {voltage_text}, configured current≈{current:.2f} A{drop_text}, "
                 f"PCB loads: {', '.join(members) or 'none'}"
             )
+        sheets_line = (
+            f"Hierarchical sheets ({len(self.schematic_netlist.hierarchical_sheets)}): "
+            + ", ".join(self.schematic_netlist.hierarchical_sheets)
+            if self.schematic_netlist.hierarchical_sheets
+            else "Hierarchical sheets: root only"
+        )
         self.netlist_power_view.setPlainText(
             f"Imported: {self.schematic_netlist.source}\n"
+            f"{sheets_line}\n"
             f"Schematic nets: {len(self.schematic_netlist.nets)} | "
             f"PCB/netlist pin differences: {len(differences)}\n\n"
-            "Power-net connectivity summary (configured currents; not a circuit solver):\n"
+            "Power-net connectivity summary (configured currents & nodal IR-drop):\n"
             + ("\n".join(rails) if rails else "No power nets identified.")
         )
         self.netlist_diff_table.setRowCount(len(differences))
@@ -652,7 +726,7 @@ class MainWindow(QMainWindow):
                 f"{diff.ref}.{diff.pin}",
                 diff.schematic_net or "Not connected",
                 diff.pcb_net or "Not connected",
-                "Check schematic and PCB synchronization",
+                "Double-click to locate on PCB",
             ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -721,6 +795,8 @@ class MainWindow(QMainWindow):
 
             self.board = parse_kicad_pcb(pcb_path, self.db, self.cfg)
             self.board_2d.packet_nets.clear()
+            self.board_2d.highlighted_net = None
+            self.board_3d.highlighted_net = None
             self.latest_signal_report = None
             self.signal_report.clear()
             self.schematic_netlist = None
@@ -733,7 +809,6 @@ class MainWindow(QMainWindow):
             if project is not None:
                 project_notes = apply_kicad_project(self.board, project, self.cfg, self.db)
 
-            # Auto-import companion schematic / netlist when opening a KiCad project
             sch_candidate = None
             if project is not None:
                 sch_candidate = project.schematic_path or project.fallback_netlist_path
@@ -745,9 +820,13 @@ class MainWindow(QMainWindow):
                     netlist = load_schematic_netlist(sch_candidate)
                     apply_schematic_netlist(self.board, netlist, self.cfg)
                     self.schematic_netlist = netlist
-                    self.netlist_source_label.setText(Path(netlist.source).name)
+                    self.netlist_source_label.setText(
+                        f"{Path(netlist.source).name} ({len(netlist.hierarchical_sheets)} sheets)"
+                    )
                     self._populate_netlist_report()
-                    project_notes.append(f"Netlist: {Path(netlist.source).name}")
+                    project_notes.append(
+                        f"Netlist: {Path(netlist.source).name} ({len(netlist.hierarchical_sheets)} sheets)"
+                    )
                 except (OSError, RuntimeError, ValueError) as net_exc:
                     if (
                         project is not None
@@ -1030,12 +1109,93 @@ class MainWindow(QMainWindow):
         for row, c in enumerate(comps):
             tc = self.board.thermal.comp_temps.get(c.ref, self.cfg.ambient_temp_c) if self.board.thermal else 0.0
             pw = scaled_comp_power(c, self.cfg.sim_vin_v, self.cfg.sim_iload_a)
+            lab_parts = []
+            if c.measured_voltage_v is not None:
+                lab_parts.append(f"{c.measured_voltage_v:.2f}V")
+            if c.measured_temp_c is not None:
+                lab_parts.append(f"{c.measured_temp_c:.1f}°C")
+            lab_str = " / ".join(lab_parts) if lab_parts else "-"
             pins_str = ", ".join(f"{p.number}:{p.role}->{p.net}" for p in c.pins[:5])
-            vals = ["✓" if c.visible else "✗", c.ref, c.value, c.category, "-" if c.voltage_rating_v is None else f"{c.voltage_rating_v:.0f}V", f"{pw:.2f}", f"{tc:.1f}", c.layer, pins_str]
+            vals = [
+                "✓" if c.visible else "✗",
+                c.ref,
+                c.value,
+                c.category,
+                "-" if c.voltage_rating_v is None else f"{c.voltage_rating_v:.0f}V",
+                f"{pw:.2f}",
+                f"{tc:.1f}",
+                lab_str,
+                c.layer,
+                pins_str,
+            ]
             for col, text in enumerate(vals):
                 it = QTableWidgetItem(text); it.setFlags(it.flags() & ~Qt.ItemIsEditable)
                 self.comp_table.setItem(row, col, it)
         self.comp_table.resizeColumnsToContents()
+
+    def _on_comp_table_clicked(self, row: int, _col: int):
+        if not self.board:
+            return
+        item = self.comp_table.item(row, 1)
+        if item and item.text() in self.board.components:
+            ref = item.text()
+            self.board_2d.selected_ref = ref
+            self.board_3d.selected_ref = ref
+            self._update_inspector(self.board.components[ref])
+
+    def _locate_selected_component(self):
+        if not self.board:
+            return
+        row = self.comp_table.currentRow()
+        if row < 0:
+            return
+        item = self.comp_table.item(row, 1)
+        if item and self.board_2d.focus_component(item.text()):
+            self.board_3d.selected_ref = item.text()
+            self.board_3d.update()
+            self.tabs.setCurrentIndex(0)
+
+    def _cross_probe_target(self, target_text: str):
+        if not self.board or not target_text:
+            return
+        for tok in target_text.replace("(", " ").replace(")", " ").replace("/", " ").split():
+            base = tok.split(".", 1)[0]
+            if base in self.board.components:
+                self.board_2d.focus_component(base)
+                self.board_3d.selected_ref = base
+                self.board_3d.update()
+                self.tabs.setCurrentIndex(0)
+                return
+        for candidate in [part.strip() for part in target_text.split("/")]:
+            if self.board_2d.focus_net(candidate):
+                self.board_3d.highlighted_net = candidate
+                self.board_3d.update()
+                self.tabs.setCurrentIndex(0)
+                return
+        if self.board_2d.focus_net(target_text.strip()):
+            self.board_3d.highlighted_net = target_text.strip()
+            self.board_3d.update()
+            self.tabs.setCurrentIndex(0)
+
+    def _locate_selected_result(self):
+        row = self.res_table.currentRow()
+        if row >= 0:
+            self._cross_probe_result_row(row)
+
+    def _cross_probe_result_row(self, row: int):
+        item = self.res_table.item(row, 2)
+        if item:
+            self._cross_probe_target(item.text())
+
+    def _cross_probe_stress_row(self, row: int):
+        item = self.stress_table.item(row, 1)
+        if item:
+            self._cross_probe_target(item.text())
+
+    def _cross_probe_netlist_row(self, row: int):
+        item = self.netlist_diff_table.item(row, 1)
+        if item:
+            self._cross_probe_target(item.text())
 
     def _open_comp_inspector(self, row: int, _col: int):
         if not self.board:
@@ -1072,7 +1232,6 @@ class MainWindow(QMainWindow):
             self.sim_tab.canvas.update()
             if self.board:
                 self.save_sidecar()
-            self.status.showMessage("Updated legend color scales.", 4000)
 
     def open_settings(self):
         dlg = SettingsDialog(self.cfg, self.board, self)
@@ -1082,7 +1241,6 @@ class MainWindow(QMainWindow):
             self.setStyleSheet(get_stylesheet(self.cfg.theme))
             self.board_2d.refresh_overlays()
             self.board_3d.update()
-            self.sim_tab.canvas.update()
             self.run_all()
             if self.board:
                 self.save_sidecar()
