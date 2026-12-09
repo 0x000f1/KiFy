@@ -31,6 +31,7 @@ class VerificationEngine:
         res.extend(self.check_dc_ir_drop())
         res.extend(self.check_copper_clearance())
         res.extend(self.check_keepout_zones())
+        res.extend(self.check_fab_annular_rings())
         res.extend(self.check_critical_unconnected_pins())
         res.extend(self.check_bom_readiness())
         res.extend(self.check_spice_operating_point())
@@ -40,6 +41,31 @@ class VerificationEngine:
         res.extend(self.check_schematic_netlist())
         res.extend(self.check_project_design_rules())
         return res
+
+    def check_fab_annular_rings(self) -> List[CheckResult]:
+        """Checks plated via annular ring width against standard PCB fab minimum (0.125 mm)."""
+        if not self.board.vias:
+            return []
+        min_ring_req = 0.125
+        worst_ring = None
+        worst_via = None
+        for via in self.board.vias:
+            ring = 0.5 * (via.size_mm - via.drill_mm)
+            if worst_ring is None or ring < worst_ring:
+                worst_ring = ring
+                worst_via = via
+        if worst_ring is None or worst_via is None:
+            return []
+        sev = "PASS" if worst_ring + 1e-4 >= min_ring_req else ("WARN" if worst_ring >= 0.09 else "FAIL")
+        return [CheckResult(
+            "PCB-FAB-01",
+            sev,
+            f"Via ({worst_via.net or 'unassigned'})",
+            "Minimum via annular ring width (fab house)",
+            f"{max(0.0, worst_ring):.3f} mm",
+            f">= {min_ring_req:.3f} mm",
+            f"Via size={worst_via.size_mm:.2f} mm, drill={worst_via.drill_mm:.2f} mm across {len(self.board.vias)} vias.",
+        )]
 
     def check_keepout_zones(self) -> List[CheckResult]:
         if not self.board.keepouts:
@@ -561,17 +587,24 @@ class VerificationEngine:
 
     def check_trace_ampacity(self) -> List[CheckResult]:
         out: List[CheckResult] = []
-        min_l: Dict[str, tuple[float, float]] = {}
+        worst_by_layer: Dict[str, tuple[float, float, float, str]] = {}
         for tr in self.board.tracks:
-            prev = min_l.get(tr.layer)
-            if prev is None or tr.max_current_a < prev[0]:
-                min_l[tr.layer] = (tr.max_current_a, tr.width_mm)
-        for layer, (i_max, w_mm) in sorted(min_l.items()):
+            ratio = tr.sim_current_a / max(0.05, tr.max_current_a)
+            prev = worst_by_layer.get(tr.layer)
+            if prev is None or ratio > prev[0]:
+                worst_by_layer[tr.layer] = (ratio, tr.sim_current_a, tr.max_current_a, f"{tr.net or 'unassigned'} (w={tr.width_mm:.2f}mm)")
+        for layer, (ratio, i_sim, i_max, desc) in sorted(worst_by_layer.items()):
             th_mm = self.board.copper_thickness_mm.get(layer, 0.035)
-            out.append(CheckResult("PCB-AMP-01", "PASS" if i_max >= self.cfg.min_signal_ampacity_a else "WARN", layer,
-                f"Min track ampacity on {layer} (ΔT={self.cfg.ampacity_delta_t_c:.0f}°C)",
-                f"{i_max:.2f} A (w={w_mm:.2f}mm)", f">= {self.cfg.min_signal_ampacity_a:.2f} A",
-                f"Copper={th_mm*1000:.1f} µm, narrowest={w_mm:.3f} mm."))
+            sev = "PASS" if ratio <= 1.0 else ("WARN" if ratio <= 1.35 else "FAIL")
+            out.append(CheckResult(
+                "PCB-AMP-01",
+                sev,
+                layer,
+                f"Peak trace current load on {layer} (ΔT={self.cfg.ampacity_delta_t_c:.0f}°C)",
+                f"{i_sim:.2f} A ({ratio*100:.0f}%)",
+                f"<= {i_max:.2f} A",
+                f"Copper={th_mm*1000:.1f} µm, highest load on {desc}.",
+            ))
         return out
 
     def check_thermal_hotspots(self) -> List[CheckResult]:

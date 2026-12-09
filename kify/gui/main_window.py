@@ -349,8 +349,11 @@ class MainWindow(QMainWindow):
         self.profile_load_btn.clicked.connect(self._load_simulation_profile)
         self.profile_compare_btn = QPushButton("Compare Selected (2+)")
         self.profile_compare_btn.clicked.connect(self._compare_simulation_profiles)
+        self.profile_delete_btn = QPushButton("Delete Selected")
+        self.profile_delete_btn.clicked.connect(self._delete_simulation_profile)
         profile_actions.addWidget(self.profile_load_btn)
         profile_actions.addWidget(self.profile_compare_btn)
+        profile_actions.addWidget(self.profile_delete_btn)
         v_profiles.addLayout(profile_actions)
         self.profile_report = QTextEdit()
         self.profile_report.setReadOnly(True)
@@ -904,6 +907,7 @@ class MainWindow(QMainWindow):
         self.profile_save_btn.setEnabled(enabled)
         self.profile_load_btn.setEnabled(enabled)
         self.profile_compare_btn.setEnabled(enabled)
+        self.profile_delete_btn.setEnabled(enabled)
 
     def _populate_simulation_profiles(self):
         self.profile_list.clear()
@@ -1049,6 +1053,19 @@ class MainWindow(QMainWindow):
             self.save_sidecar()
             self.status.showMessage(f"Loaded simulation profile: {name}", 5000)
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            QMessageBox.critical(self, "Profile Error", str(exc))
+
+    def _delete_simulation_profile(self):
+        if not self.profile_store:
+            return
+        selected = [item.text() for item in self.profile_list.selectedItems()]
+        if not selected:
+            return
+        try:
+            deleted = sum(1 for name in selected if self.profile_store.delete(name))
+            self._populate_simulation_profiles()
+            self.status.showMessage(f"Deleted {deleted} simulation profile(s).", 4000)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
             QMessageBox.critical(self, "Profile Error", str(exc))
 
     def _compare_simulation_profiles(self):

@@ -203,6 +203,27 @@ def _extract_pts(pts_node: Optional[List[Any]]) -> List[Tuple[float, float]]:
     return raw_pts
 
 
+def _expand_zone_layers(z_node: List[Any], copper_layers: List[str]) -> List[str]:
+    target_layers: List[str] = []
+    lay_single = find_child(z_node, "layer")
+    lays_multi = find_child(z_node, "layers")
+    if lay_single and len(lay_single) >= 2:
+        raw_lays = [str(lay_single[1])]
+    elif lays_multi and len(lays_multi) >= 2:
+        raw_lays = [str(item) for item in lays_multi[1:]]
+    else:
+        raw_lays = ["F.Cu"]
+
+    for item in raw_lays:
+        if item in ("*.Cu", "F&B.Cu"):
+            for cl in (copper_layers if item == "*.Cu" else ["F.Cu", "B.Cu"]):
+                if cl not in target_layers:
+                    target_layers.append(cl)
+        elif item not in target_layers:
+            target_layers.append(item)
+    return target_layers
+
+
 def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
     raw = path.read_text(encoding="utf-8")
     root = parse_sexp(raw)[0]
@@ -370,50 +391,37 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
                 layers=lays, net=net_val,
             ))
 
-    for z in find_children(root, "zone"):
-        ko_n = find_child(z, "keepout")
-        if ko_n is not None:
-            poly_n = find_child(z, "polygon")
-            pts_n = find_child(poly_n, "pts") if poly_n else None
-            raw_pts = _extract_pts(pts_n)
-            if len(raw_pts) >= 3:
-                def _ko_flag(tag: str) -> bool:
-                    item = find_child(ko_n, tag)
-                    return (str(item[1]).lower() == "not_allowed") if item and len(item) >= 2 else True
-
-                target_layers: List[str] = []
-                lay_single = find_child(z, "layer")
-                lays_multi = find_child(z, "layers")
-                if lay_single and len(lay_single) >= 2:
-                    target_layers = [str(lay_single[1])]
-                elif lays_multi and len(lays_multi) >= 2:
-                    for item in lays_multi[1:]:
-                        s_item = str(item)
-                        if s_item == "*.Cu":
-                            target_layers.extend(model.copper_layers)
-                        else:
-                            target_layers.append(s_item)
-                if not target_layers:
-                    target_layers = ["F.Cu"]
-                for ko_lay in target_layers:
-                    model.keepouts.append(KeepoutZone(
-                        layer=ko_lay,
-                        points=raw_pts,
-                        no_tracks=_ko_flag("tracks"),
-                        no_vias=_ko_flag("vias"),
-                        no_pour=_ko_flag("copperpour"),
-                        no_footprints=_ko_flag("footprints"),
-                    ))
-            continue
-
-        nn = find_child(z, "net_name") or find_child(z, "net")
-        net_val = _resolve_net_node(nn, net_id_to_name)
-        for fpoly in find_children(z, "filled_polygon"):
-            ly_n, pts_n = find_child(fpoly, "layer"), find_child(fpoly, "pts")
-            if ly_n and pts_n:
+    for z_tag in ("zone", "rule_area"):
+        for z in find_children(root, z_tag):
+            ko_n = find_child(z, "keepout")
+            if ko_n is not None:
+                poly_n = find_child(z, "polygon")
+                pts_n = find_child(poly_n, "pts") if poly_n else None
                 raw_pts = _extract_pts(pts_n)
                 if len(raw_pts) >= 3:
-                    model.zones.append(CopperZone(net=net_val, layer=ly_n[1], points=raw_pts))
+                    def _ko_flag(tag: str) -> bool:
+                        item = find_child(ko_n, tag)
+                        return (str(item[1]).lower() == "not_allowed") if item and len(item) >= 2 else True
+
+                    for ko_lay in _expand_zone_layers(z, model.copper_layers):
+                        model.keepouts.append(KeepoutZone(
+                            layer=ko_lay,
+                            points=raw_pts,
+                            no_tracks=_ko_flag("tracks"),
+                            no_vias=_ko_flag("vias"),
+                            no_pour=_ko_flag("copperpour"),
+                            no_footprints=_ko_flag("footprints"),
+                        ))
+                continue
+
+            nn = find_child(z, "net_name") or find_child(z, "net")
+            net_val = _resolve_net_node(nn, net_id_to_name)
+            for fpoly in find_children(z, "filled_polygon"):
+                ly_n, pts_n = find_child(fpoly, "layer"), find_child(fpoly, "pts")
+                if ly_n and pts_n:
+                    raw_pts = _extract_pts(pts_n)
+                    if len(raw_pts) >= 3:
+                        model.zones.append(CopperZone(net=net_val, layer=ly_n[1], points=raw_pts))
 
     if edge_xs and edge_ys:
         model.outline = BoardOutline(min(edge_xs), min(edge_ys), max(edge_xs), max(edge_ys), corner_r)

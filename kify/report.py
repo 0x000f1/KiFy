@@ -57,6 +57,23 @@ def _table(headers: List[str], rows: Iterable[Iterable[object]]) -> str:
     return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
 
 
+def _compact_pin_summary(comp) -> str:
+    connected: List[str] = []
+    unconnected_count = 0
+    for pin in comp.pins:
+        if not pin.net or pin.net.lower().startswith("unconnected-("):
+            unconnected_count += 1
+            continue
+        connected.append(f"{pin.number}:{pin.name or '-'}[{pin.role}]→{pin.net}")
+    if len(connected) > 16:
+        shown = "; ".join(connected[:16]) + f"; +{len(connected) - 16} more"
+    else:
+        shown = "; ".join(connected)
+    if unconnected_count:
+        shown = f"{shown}; ({unconnected_count} NC)" if shown else f"{unconnected_count} NC"
+    return shown or "No pin data"
+
+
 def build_report_html(
     board: BoardModel,
     cfg: KifyConfig,
@@ -84,8 +101,8 @@ def build_report_html(
         ("Schematic netlist", Path(board.schematic_netlist_source).name if board.schematic_netlist_source else "Not imported"),
         ("Hierarchical sheets", sheets_text),
         ("Outline", f"{outline.width:.2f} × {outline.height:.2f} mm (thickness {board.board_thickness_mm:.2f} mm)"),
-        ("Components / tracks / vias / zones",
-         f"{len(board.components)} / {len(board.tracks)} / {len(board.vias)} / {len(board.zones)}"),
+        ("Components / tracks / vias / zones / keepouts",
+         f"{len(board.components)} / {len(board.tracks)} / {len(board.vias)} / {len(board.zones)} / {len(board.keepouts)}"),
         ("Copper layers", ", ".join(board.copper_layers)),
         ("Simulation point",
          f"{cfg.sim_vin_v:.2f} V, {cfg.sim_iload_a:.2f} A, "
@@ -122,46 +139,34 @@ def build_report_html(
         temp = thermal.comp_temps.get(comp.ref) if thermal else None
         junction_temp = thermal.comp_junction_temps_c.get(comp.ref) if thermal else None
         junction_uncertainty = thermal.comp_temp_uncertainty_c.get(comp.ref, 0.0) if thermal else 0.0
-        operating_temp = f"Board {temp:.2f} °C" if temp is not None else "Board N/A"
+        operating_temp = f"{temp:.1f} °C" if temp is not None else "N/A"
         if junction_temp is not None:
-            operating_temp += f"; Tj {junction_temp:.2f} ± {junction_uncertainty:.2f} °C"
+            operating_temp += f" (Tj {junction_temp:.1f}±{junction_uncertainty:.1f}°C)"
         ratings = (
-            f"{comp.voltage_rating_v:.2f} V" if comp.voltage_rating_v is not None else "V N/A"
+            f"{comp.voltage_rating_v:.0f}V" if comp.voltage_rating_v is not None else "-"
         ) + " / " + (
-            f"{comp.current_rating_a:.3f} A" if comp.current_rating_a is not None else "I N/A"
+            f"{comp.current_rating_a:.2f}A" if comp.current_rating_a is not None else "-"
         )
-        thermal_model = (
-            f"Rθ {comp.thermal_resistance_c_per_w:.2f} °C/W" if comp.thermal_resistance_c_per_w is not None else "Rθ N/A"
-        ) + "; " + (
-            f"Tj max {comp.max_junction_temp_c:.1f} °C" if comp.max_junction_temp_c is not None else "Tj max N/A"
-        ) + f"; uncertainty {comp.thermal_uncertainty_pct:.1f}%"
         measured_parts = []
         if comp.measured_voltage_v is not None:
-            measured_parts.append(f"Lab {comp.measured_voltage_v:.2f} V")
-        else:
-            measured_parts.append("V N/A")
+            measured_parts.append(f"{comp.measured_voltage_v:.2f}V")
         if comp.measured_temp_c is not None:
-            delta_str = f" (Δ={comp.measured_temp_c - temp:+.1f}°C)" if temp is not None else ""
-            measured_parts.append(f"Lab {comp.measured_temp_c:.2f} °C{delta_str}")
-        else:
-            measured_parts.append("T N/A")
-        measured = " / ".join(measured_parts)
+            delta_str = f" ({comp.measured_temp_c - temp:+.1f}°C)" if temp is not None else ""
+            measured_parts.append(f"{comp.measured_temp_c:.1f}°C{delta_str}")
+        measured = " / ".join(measured_parts) if measured_parts else "-"
+        short_fp = comp.footprint.split(":", 1)[-1]
         component_rows.append((
             comp.ref,
-            f"{comp.value} ({comp.category})",
-            f"{comp.footprint} / {comp.layer}",
+            f"{comp.value} [{comp.category}]",
+            f"{short_fp} ({comp.layer})",
             operating_temp,
-            f"{scaled_comp_power(comp, cfg.sim_vin_v, cfg.sim_iload_a):.4f}",
+            f"{scaled_comp_power(comp, cfg.sim_vin_v, cfg.sim_iload_a):.3f}",
             ratings,
-            thermal_model,
             measured,
-            "; ".join(
-                f"{pin.number}:{pin.name or '-'} [{pin.role}] → {pin.net or 'NC'}"
-                for pin in comp.pins
-            ) or "No pin data",
+            _compact_pin_summary(comp),
         ))
     if not component_rows:
-        component_rows = [("No components", "", "", "", "", "", "", "", "")]
+        component_rows = [("No components", "", "", "", "", "", "", "")]
 
     result_rows = [
         (result.severity, result.rule_id, result.target, result.title, result.measured, result.expected, result.details)
@@ -236,18 +241,17 @@ def build_report_html(
 
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>
-body {{ font-family: sans-serif; color: #20252b; font-size: 9pt; }}
-h1 {{ color: #174a73; font-size: 23pt; margin-bottom: 4px; }}
-h2 {{ color: #174a73; border-bottom: 1px solid #8da7ba; padding-bottom: 3px; margin-top: 20px; }}
-h3 {{ color: #35566d; }}
+body {{ font-family: sans-serif; color: #20252b; font-size: 8.5pt; }}
+h1 {{ color: #174a73; font-size: 21pt; margin-bottom: 4px; }}
+h2 {{ color: #174a73; border-bottom: 1px solid #8da7ba; padding-bottom: 2px; margin-top: 16px; }}
 .subtitle {{ color: #5b6872; }}
-.score {{ background: #e8f1f7; border: 1px solid #8da7ba; padding: 10px; font-size: 14pt; }}
-table {{ border-collapse: collapse; width: 100%; margin: 5px 0 12px; }}
-th {{ background: #dce8f0; color: #18384f; text-align: left; }}
-td, th {{ border: 1px solid #c5d0d8; padding: 4px; vertical-align: top; }}
+.score {{ background: #e8f1f7; border: 1px solid #8da7ba; padding: 8px; font-size: 13pt; }}
+table {{ border-collapse: collapse; width: 100%; margin: 4px 0 10px; }}
+th {{ background: #dce8f0; color: #18384f; text-align: left; font-size: 8pt; }}
+td, th {{ border: 1px solid #c5d0d8; padding: 3px 4px; vertical-align: top; word-wrap: break-word; }}
 tr {{ page-break-inside: avoid; }}
 .image {{ text-align: center; }}
-.small {{ font-size: 8pt; color: #59636b; }}
+.small {{ font-size: 7.5pt; color: #59636b; }}
 </style></head><body>
 <h1>KiFy Board Analysis Report</h1>
 <p class="subtitle">Generated by KiFy · {escape(board.file_path or 'unsaved board')}</p>
@@ -270,7 +274,7 @@ tr {{ page-break-inside: avoid; }}
 <h2>Route summary by layer and net</h2>
 {_table(["Layer", "Net", "Segments", "Length (mm)", "Width range (mm)", "Z₀ range (Ω)", "Peak J (A/mm²)"], route_rows)}
 <h2>Components</h2>
-{_table(["Ref", "Part / category", "Footprint / layer", "Estimated temperature", "Power (W)", "Voltage / current rating", "Thermal limits", "Measured voltage / temperature", "Pin nets"], component_rows)}
+{_table(["Ref", "Part / category", "Footprint (layer)", "Temp", "Power (W)", "Rating", "Lab V / T", "Connected pins"], component_rows)}
 <h2>Schematic / PCB connectivity</h2>
 {_table(["Ref", "Pin", "Schematic net", "PCB net", "Comparison"], netlist_rows)}
 <h2>Verification results</h2>

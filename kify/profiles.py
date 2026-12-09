@@ -93,6 +93,20 @@ class SimulationProfileStore:
             json.dumps({"profiles": profiles}, indent=2), encoding="utf-8"
         )
 
+    def delete(self, name: str) -> bool:
+        clean_name = name.strip()
+        if not clean_name:
+            return False
+        profiles = self._read_profiles()
+        if clean_name not in profiles:
+            return False
+        del profiles[clean_name]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps({"profiles": profiles}, indent=2), encoding="utf-8"
+        )
+        return True
+
     def ensure_reference_snapshots(self, cfg: KifyConfig) -> List[str]:
         existing = set(self.names())
         reference_profiles = (

@@ -93,12 +93,10 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
         dev_up = dev_name.upper()
         prefix = dev_up[0]
 
-        # Skip mechanical holes, fiducials, logos, and single-pin test points
         if dev_up.startswith(("H", "FID", "MH", "MP", "LOGO", "TP", "G***")):
             out_lines.append(f"* [KiFy skipped mechanical/non-SPICE symbol] {raw_line}")
             continue
 
-        # Passive R / C / L: strip KiCad wattage/tolerance/dielectric suffixes (e.g. '10m 3W 1%')
         if prefix in ("R", "C", "L"):
             if len(tokens) < 4:
                 out_lines.append(f"* [KiFy skipped incomplete passive] {raw_line}")
@@ -110,7 +108,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
                 out_lines.append(f"{dev_name} {tokens[1]} {tokens[2]} {m.group(1)}")
                 continue
 
-        # Fuses exported as 'F1 n1 n2 _f1' -> replace with 5 mOhm resistive link
         if prefix == "F":
             if len(tokens) >= 3 and not tokens[2].startswith("_"):
                 _track_nodes(tokens[1:3])
@@ -119,7 +116,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
                 out_lines.append(f"* [KiFy skipped unmodeled fuse] {raw_line}")
             continue
 
-        # Diodes, Zeners (DZ*), TVS & LEDs: map undefined or incomplete model lines safely
         if prefix == "D":
             if len(tokens) < 4:
                 out_lines.append(f"* [KiFy skipped unmodeled diode/zener] {raw_line}")
@@ -138,7 +134,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
             out_lines.append(f"{dev_name} {tokens[1]} {tokens[2]} {mdl}")
             continue
 
-        # Transistors (MOSFETs exported as Q* with 3 pins + model)
         if prefix == "Q":
             if len(tokens) < 5:
                 out_lines.append(f"* [KiFy skipped incomplete transistor] {raw_line}")
@@ -150,7 +145,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
                 out_lines.append(f"M_{dev_name} {tokens[1]} {tokens[2]} {tokens[3]} {tokens[3]} {mos_mdl}")
                 continue
 
-        # Subcircuits (X*) referencing undefined .subckt
         if prefix == "X":
             if len(tokens) < 3:
                 out_lines.append(f"* [KiFy skipped incomplete subcircuit] {raw_line}")
@@ -161,7 +155,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
                 out_lines.append(f"* [KiFy skipped unmodeled subcircuit] {raw_line}")
                 continue
 
-        # Connectors (J*, JP*), switches (SW*), and unmodeled ICs (U*)
         if dev_up.startswith(("J", "JP", "SW", "U")):
             _track_nodes(tokens[1:-1] if len(tokens) > 2 else tokens[1:])
             out_lines.append(f"* [KiFy skipped unmodeled symbol] {raw_line}")
@@ -171,7 +164,6 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
             _track_nodes(tokens[1:3])
         out_lines.append(raw_line)
 
-    # Ensure every remaining node has a DC path to ground so ngspice never fails on floating nodes
     if discovered_nodes:
         out_lines.append("* KiFy high-impedance DC reference bleeds")
         for idx, nd in enumerate(sorted(discovered_nodes), start=1):
@@ -194,14 +186,34 @@ def build_behavioral_spice_netlist(board: BoardModel, cfg: KifyConfig) -> str:
     active_nodes: set[str] = {"0"}
     driven_rails: set[str] = set()
 
+    # Detect rails fed across a shunt resistor so we do not short both sides with ideal voltage sources
+    shunt_pairs: list[tuple[str, str]] = []
+    for comp in board.components.values():
+        if comp.category == "shunt_resistor" and len(comp.pins) >= 2:
+            n1, n2 = comp.pins[0].net, comp.pins[1].net
+            if n1 and n2 and n1 != n2:
+                shunt_pairs.append((n1, n2))
+
     # 1. Primary input voltage source(s)
     input_rails = [
         net for net in sorted(board.rail_voltages)
-        if any(tag in net.upper() for tag in ("V_IN_MAIN", "V_PROTECTED", "VIN", "+24V", "+48V", "+12V"))
+        if any(tag in net.upper() for tag in ("V_PROTECTED", "V_IN_MAIN", "VIN", "+24V", "+48V", "+12V"))
     ]
     if not input_rails and board.rail_voltages:
         highest = max(board.rail_voltages.items(), key=lambda kv: kv[1])[0]
         input_rails = [highest]
+
+    # Prefer upstream V_PROTECTED over downstream V_IN_MAIN when a shunt connects them
+    if any("V_PROTECTED" in n.upper() for n in input_rails) and any("V_IN_MAIN" in n.upper() for n in input_rails):
+        if shunt_pairs:
+            input_rails = [n for n in input_rails if "V_IN_MAIN" not in n.upper()]
+
+    shunt_fed_rails: set[str] = set()
+    for n1, n2 in shunt_pairs:
+        if n1 in input_rails and n2 not in input_rails:
+            shunt_fed_rails.add(n2)
+        elif n2 in input_rails and n1 not in input_rails:
+            shunt_fed_rails.add(n1)
 
     for idx, rnet in enumerate(input_rails, start=1):
         snode = _spice_node(rnet)
@@ -278,17 +290,19 @@ def build_behavioral_spice_netlist(board: BoardModel, cfg: KifyConfig) -> str:
                 lines.append(f"D_{dev} {na} {nk} {mdl}")
                 active_nodes.update((na, nk))
 
-    # 4. Rail DC load current sinks (for active driven rails)
+    # 4. Rail DC load current sinks (avoid duplicating load across both ends of a shunt)
+    loadable_rails = driven_rails | {_spice_node(n) for n in shunt_fed_rails}
+    upstream_shunt_nodes = {_spice_node(n) for n in input_rails if shunt_fed_rails}
     for rnet, v_nom in sorted(board.rail_voltages.items()):
         snode = _spice_node(rnet)
-        if snode == "0" or snode not in driven_rails or v_nom <= 0.1:
+        if snode == "0" or snode not in loadable_rails or snode in upstream_shunt_nodes or v_nom <= 0.1:
             continue
         i_load = simulated_net_current_a(rnet, board, cfg)
         if i_load > 1e-4:
             r_load = max(0.05, v_nom / i_load)
             lines.append(f"R_LOAD_{snode} {snode} 0 {r_load:.4f}")
 
-    # 5. Weak bleed resistors on every non-ground node to prevent floating-subcircuit singularities
+    # 5. Weak bleed resistors on every non-ground node
     for node in sorted(active_nodes):
         if node != "0":
             lines.append(f"R_BLEED_{node} {node} 0 1G")
