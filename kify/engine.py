@@ -28,7 +28,66 @@ class VerificationEngine:
         res.extend(self.check_thermal_hotspots())
         res.extend(self.check_component_junction_limits())
         res.extend(self.check_schematic_netlist())
+        res.extend(self.check_project_design_rules())
         return res
+
+    def check_project_design_rules(self) -> List[CheckResult]:
+        rules = self.board.project_design_rules
+        out: List[CheckResult] = []
+        proj_name = Path(self.board.project_file_path).name if self.board.project_file_path else ".kicad_pro"
+
+        if rules:
+            min_w = rules.get("min_track_width")
+            if min_w and self.board.tracks:
+                narrowest = min(self.board.tracks, key=lambda t: t.width_mm)
+                sev = "PASS" if narrowest.width_mm + 1e-6 >= min_w else "FAIL"
+                out.append(CheckResult(
+                    "PCB-DRC-01",
+                    sev,
+                    f"{narrowest.layer} ({narrowest.net or 'unassigned'})",
+                    "Project min track width (.kicad_pro)",
+                    f"{narrowest.width_mm:.3f} mm",
+                    f">= {min_w:.3f} mm",
+                    f"Checked against {proj_name} board.design_settings.rules.",
+                ))
+
+            min_vd = rules.get("min_via_diameter")
+            min_drill = rules.get("min_via_drill")
+            if (min_vd or min_drill) and self.board.vias:
+                smallest_v = min(self.board.vias, key=lambda v: (v.size_mm, v.drill_mm))
+                ok_d = (not min_vd) or (smallest_v.size_mm + 1e-6 >= min_vd)
+                ok_dr = (not min_drill) or (smallest_v.drill_mm + 1e-6 >= min_drill)
+                out.append(CheckResult(
+                    "PCB-DRC-02",
+                    "PASS" if (ok_d and ok_dr) else "FAIL",
+                    f"Via ({smallest_v.net or 'unassigned'})",
+                    "Project min via size / drill (.kicad_pro)",
+                    f"{smallest_v.size_mm:.3f} / {smallest_v.drill_mm:.3f} mm",
+                    f">= {min_vd or 0.0:.3f} / {min_drill or 0.0:.3f} mm",
+                    f"Checked against {proj_name} board.design_settings.rules.",
+                ))
+
+        if self.board.project_netclasses and self.board.project_netclass_assignments and self.board.tracks:
+            for net_name, nc_name in sorted(self.board.project_netclass_assignments.items()):
+                nc_props = self.board.project_netclasses.get(nc_name, {})
+                req_w = nc_props.get("track_width")
+                if not req_w or req_w <= 0:
+                    continue
+                net_tracks = [t for t in self.board.tracks if t.net == net_name]
+                if not net_tracks:
+                    continue
+                narrowest = min(net_tracks, key=lambda t: t.width_mm)
+                if narrowest.width_mm + 1e-6 < req_w:
+                    out.append(CheckResult(
+                        "PCB-DRC-03",
+                        "WARN",
+                        f"{net_name} [{nc_name}]",
+                        "Netclass track width (.kicad_pro)",
+                        f"{narrowest.width_mm:.3f} mm ({narrowest.layer})",
+                        f">= {req_w:.3f} mm",
+                        f"Net assigned to KiCad netclass '{nc_name}' in {proj_name}.",
+                    ))
+        return out
 
     def check_schematic_netlist(self) -> List[CheckResult]:
         out: List[CheckResult] = []

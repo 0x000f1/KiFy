@@ -1,7 +1,7 @@
 import math
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import KifyConfig
 from .datasheet_db import DatasheetDB
@@ -178,6 +178,17 @@ def _kicad_rotate(dx: float, dy: float, deg: float) -> Tuple[float, float]:
     return dx * math.cos(rad) - dy * math.sin(rad), dx * math.sin(rad) + dy * math.cos(rad)
 
 
+def _resolve_net_node(net_node: Optional[List[Any]], net_id_to_name: Dict[str, str]) -> str:
+    if not net_node:
+        return ""
+    if len(net_node) >= 3:
+        return str(net_node[2])
+    if len(net_node) >= 2:
+        raw = str(net_node[1])
+        return net_id_to_name.get(raw, raw)
+    return ""
+
+
 def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
     raw = path.read_text(encoding="utf-8")
     root = parse_sexp(raw)[0]
@@ -188,6 +199,12 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
         t_n = find_child(tb, "title")
         if t_n and len(t_n) >= 2:
             model.title = t_n[1]
+
+    gen = find_child(root, "general")
+    if gen:
+        g_th = find_child(gen, "thickness")
+        if g_th and len(g_th) >= 2:
+            model.board_thickness_mm = float(g_th[1])
 
     setup = find_child(root, "setup")
     stackup_n = find_child(setup, "stackup") if setup else None
@@ -207,6 +224,8 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
                 model.copper_thickness_mm[lname] = th if th > 0 else 0.035
                 copper_order.append(lname)
             z_cursor += th
+    if z_cursor > 0:
+        model.board_thickness_mm = z_cursor
     model.copper_layers = copper_order or ["F.Cu", "B.Cu"]
     if not model.copper_thickness_mm:
         model.copper_thickness_mm = {l: 0.035 for l in model.copper_layers}
@@ -224,7 +243,16 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
                 if r_n:
                     corner_r = max(corner_r, float(r_n[1]))
 
+    net_id_to_name: Dict[str, str] = {}
     net_names: set[str] = set()
+    for net_decl in find_children(root, "net"):
+        if len(net_decl) >= 3:
+            nid = str(net_decl[1])
+            nname = str(net_decl[2])
+            net_id_to_name[nid] = nname
+            if nname:
+                net_names.add(nname)
+
     for fp in find_children(root, "footprint"):
         fp_name = fp[1]
         lay_n = find_child(fp, "layer")
@@ -276,8 +304,7 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
             if not pnum:
                 continue
             is_tht = (pad[2] if len(pad) > 2 else "smd") == "thru_hole"
-            net_n = find_child(pad, "net")
-            net = (net_n[2] if len(net_n) >= 3 else (net_n[1] if len(net_n) >= 2 else "")) if net_n else ""
+            net = _resolve_net_node(find_child(pad, "net"), net_id_to_name)
             if net:
                 net_names.add(net)
             pf_n, pt_n = find_child(pad, "pinfunction"), find_child(pad, "pintype")
@@ -310,10 +337,10 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
         s_n, e_n = find_child(seg, "start"), find_child(seg, "end")
         w_n, l_n, n_n = find_child(seg, "width"), find_child(seg, "layer"), find_child(seg, "net")
         if s_n and e_n and w_n and l_n:
-            net_val = (n_n[2] if len(n_n) >= 3 else (n_n[1] if len(n_n) >= 2 else "")) if n_n else ""
+            net_val = _resolve_net_node(n_n, net_id_to_name)
             sx, sy, ex, ey = float(s_n[1]), float(s_n[2]), float(e_n[1]), float(e_n[2])
             model.tracks.append(TrackSegment(
-                net=str(net_val), layer=l_n[1], width_mm=float(w_n[1]),
+                net=net_val, layer=l_n[1], width_mm=float(w_n[1]),
                 start=(sx, sy), end=(ex, ey), length_mm=math.hypot(ex - sx, ey - sy),
             ))
 
@@ -321,17 +348,17 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
         at_n, sz_n = find_child(v, "at"), find_child(v, "size")
         dr_n, ly_n, n_n = find_child(v, "drill"), find_child(v, "layers"), find_child(v, "net")
         if at_n and sz_n:
-            net_val = (n_n[2] if len(n_n) >= 3 else (n_n[1] if len(n_n) >= 2 else "")) if n_n else ""
+            net_val = _resolve_net_node(n_n, net_id_to_name)
             lays = (ly_n[1], ly_n[2]) if ly_n and len(ly_n) >= 3 else ("F.Cu", "B.Cu")
             model.vias.append(Via(
                 x=float(at_n[1]), y=float(at_n[2]),
                 size_mm=float(sz_n[1]), drill_mm=float(dr_n[1]) if dr_n else 0.3,
-                layers=lays, net=str(net_val),
+                layers=lays, net=net_val,
             ))
 
     for z in find_children(root, "zone"):
         nn = find_child(z, "net_name") or find_child(z, "net")
-        net_val = (nn[2] if len(nn) >= 3 else (nn[1] if len(nn) >= 2 else "")) if nn else ""
+        net_val = _resolve_net_node(nn, net_id_to_name)
         for fpoly in find_children(z, "filled_polygon"):
             ly_n, pts_n = find_child(fpoly, "layer"), find_child(fpoly, "pts")
             if ly_n and pts_n:
@@ -344,7 +371,7 @@ def parse_kicad_pcb(path: Path, db: DatasheetDB, cfg: KifyConfig) -> BoardModel:
                 if len(raw_pts) > 1 and raw_pts[0] == raw_pts[-1]:
                     raw_pts.pop()
                 if len(raw_pts) >= 3:
-                    model.zones.append(CopperZone(net=str(net_val), layer=ly_n[1], points=raw_pts))
+                    model.zones.append(CopperZone(net=net_val, layer=ly_n[1], points=raw_pts))
 
     if edge_xs and edge_ys:
         model.outline = BoardOutline(min(edge_xs), min(edge_ys), max(edge_xs), max(edge_ys), corner_r)
