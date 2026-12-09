@@ -66,7 +66,7 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
     def _track_nodes(nodes: List[str]) -> None:
         for nd in nodes:
             low = nd.lower()
-            if low and low != "0" and not low.startswith("unconnected-"):
+            if low and low != "0" and not low.startswith(("unconnected-", "__")):
                 discovered_nodes.add(low)
 
     for raw_line in netlist.splitlines():
@@ -99,7 +99,10 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
             continue
 
         # Passive R / C / L: strip KiCad wattage/tolerance/dielectric suffixes (e.g. '10m 3W 1%')
-        if prefix in ("R", "C", "L") and len(tokens) >= 4:
+        if prefix in ("R", "C", "L"):
+            if len(tokens) < 4:
+                out_lines.append(f"* [KiFy skipped incomplete passive] {raw_line}")
+                continue
             _track_nodes(tokens[1:3])
             val_tok = tokens[3].replace("Ω", "").replace("Ohm", "").replace("µ", "u").replace("μ", "u")
             m = re.match(r"^([0-9]+(?:\.[0-9]+)?(?:[fpnumkMGT]|meg)?)", val_tok, re.IGNORECASE)
@@ -116,14 +119,17 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
                 out_lines.append(f"* [KiFy skipped unmodeled fuse] {raw_line}")
             continue
 
-        # Diodes & LEDs: map undefined model names to fallback diode models
-        if prefix == "D" and len(tokens) >= 4:
+        # Diodes, Zeners (DZ*), TVS & LEDs: map undefined or incomplete model lines safely
+        if prefix == "D":
+            if len(tokens) < 4:
+                out_lines.append(f"* [KiFy skipped unmodeled diode/zener] {raw_line}")
+                continue
             _track_nodes(tokens[1:3])
             mdl = tokens[3].lower()
             if mdl not in defined_models:
                 if "led" in mdl or "ws2812" in mdl:
                     mdl = "__kify_d_led"
-                elif any(k in mdl for k in ("bzt", "smbj", "smaj", "zener", "tvs")):
+                elif dev_up.startswith("DZ") or any(k in mdl for k in ("bzt", "smbj", "smaj", "zener", "tvs")):
                     mdl = "__kify_d_zener"
                 elif any(k in mdl for k in ("b560", "ss3", "ss5", "mbr", "schottky")):
                     mdl = "__kify_d_schottky"
@@ -133,16 +139,22 @@ def _sanitize_kicad_spice_netlist(netlist: str) -> str:
             continue
 
         # Transistors (MOSFETs exported as Q* with 3 pins + model)
-        if prefix == "Q" and len(tokens) >= 5:
+        if prefix == "Q":
+            if len(tokens) < 5:
+                out_lines.append(f"* [KiFy skipped incomplete transistor] {raw_line}")
+                continue
             mdl = tokens[-1].lower()
             if mdl not in defined_models:
                 _track_nodes(tokens[1:4])
-                mos_mdl = "__kify_pmos" if ("p" in mdl and "80p" in mdl or mdl.startswith("p")) else "__kify_nmos"
+                mos_mdl = "__kify_pmos" if ("80p" in mdl or mdl.startswith("p")) else "__kify_nmos"
                 out_lines.append(f"M_{dev_name} {tokens[1]} {tokens[2]} {tokens[3]} {tokens[3]} {mos_mdl}")
                 continue
 
         # Subcircuits (X*) referencing undefined .subckt
-        if prefix == "X" and len(tokens) >= 3:
+        if prefix == "X":
+            if len(tokens) < 3:
+                out_lines.append(f"* [KiFy skipped incomplete subcircuit] {raw_line}")
+                continue
             sub_name = tokens[-1].lower()
             if sub_name not in defined_subckts:
                 _track_nodes(tokens[1:-1])

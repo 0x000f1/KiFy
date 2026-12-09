@@ -1,4 +1,5 @@
 import math
+import re
 from typing import Dict, List, Optional, Set
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -59,55 +60,6 @@ class Board2DWidget(QWidget):
         self.refresh_overlays()
         self.fit_board()
 
-    def focus_component(self, ref: str) -> bool:
-        """Selects and centers a component in the 2D viewport for cross-probing."""
-        if not self.board or ref not in self.board.components:
-            return False
-        comp = self.board.components[ref]
-        comp.visible = True
-        self.visible_layers.add(comp.layer)
-        self.active_layer = comp.layer
-        self.selected_ref = ref
-        self.zoom = max(self.zoom, 18.0)
-        cx, cy = comp.center_x, comp.center_y
-        if self.flip_bottom:
-            bcx = self.board.outline.min_x + self.board.outline.width / 2.0
-            cx = 2.0 * bcx - cx
-        self.pan_x = self.width() / 2.0 - cx * self.zoom
-        self.pan_y = self.height() / 2.0 - cy * self.zoom
-        self.componentInspected.emit(comp)
-        self.update()
-        return True
-
-    def focus_net(self, net: str) -> bool:
-        """Highlights and centers on all copper segments/pads belonging to a net."""
-        if not self.board or not net:
-            return False
-        xs: list[float] = []
-        ys: list[float] = []
-        for tr in self.board.tracks:
-            if tr.net == net:
-                xs.extend([tr.start[0], tr.end[0]])
-                ys.extend([tr.start[1], tr.end[1]])
-        for comp in self.board.components.values():
-            for pin in comp.pins:
-                if pin.net == net:
-                    xs.append(pin.x)
-                    ys.append(pin.y)
-        self.highlighted_net = net
-        if xs and ys:
-            cx = 0.5 * (min(xs) + max(xs))
-            cy = 0.5 * (min(ys) + max(ys))
-            span = max(8.0, max(max(xs) - min(xs), max(ys) - min(ys)) * 1.4)
-            self.zoom = max(6.0, min(32.0, min(self.width(), self.height()) / span))
-            if self.flip_bottom:
-                bcx = self.board.outline.min_x + self.board.outline.width / 2.0
-                cx = 2.0 * bcx - cx
-            self.pan_x = self.width() / 2.0 - cx * self.zoom
-            self.pan_y = self.height() / 2.0 - cy * self.zoom
-        self.update()
-        return True
-
     def refresh_overlays(self):
         self._status_by_ref.clear()
         self._stress_by_ref.clear()
@@ -148,6 +100,77 @@ class Board2DWidget(QWidget):
         self.pan_x = self.width() / 2.0 - (out.min_x + out.width / 2.0) * self.zoom
         self.pan_y = self.height() / 2.0 - (out.min_y + out.height / 2.0) * self.zoom
         self.update()
+
+    def _center_world_box(self, min_x: float, min_y: float, max_x: float, max_y: float) -> None:
+        if not self.board:
+            return
+        w_box = max(3.0, max_x - min_x)
+        h_box = max(3.0, max_y - min_y)
+        zx = self.width() / (w_box * 3.2)
+        zy = self.height() / (h_box * 3.2)
+        self.zoom = max(6.0, min(55.0, min(zx, zy)))
+        wx = 0.5 * (min_x + max_x)
+        wy = 0.5 * (min_y + max_y)
+        if self.flip_bottom:
+            cx = self.board.outline.min_x + self.board.outline.width / 2.0
+            wx = 2.0 * cx - wx
+        self.pan_x = self.width() / 2.0 - wx * self.zoom
+        self.pan_y = self.height() / 2.0 - wy * self.zoom
+        self.update()
+
+    def focus_on_target(self, target: str) -> bool:
+        """Cross-probes and zooms onto a component reference, net name, or keepout target."""
+        if not self.board or not target:
+            return False
+
+        # 1. Try matching a component reference (e.g. 'U2', 'D1 / U1', 'U2 (C5)', 'R7.2')
+        tokens = re.split(r"[\s()/.,\[\]]+", target.strip())
+        for tok in tokens:
+            if tok in self.board.components:
+                comp = self.board.components[tok]
+                self.selected_ref = comp.ref
+                self.visible_layers.add(comp.layer)
+                self.active_layer = comp.layer
+                self.componentInspected.emit(comp)
+                self._center_world_box(comp.min_x, comp.min_y, comp.max_x, comp.max_y)
+                return True
+
+        # 2. Try matching a routed net name
+        all_nets = {tr.net for tr in self.board.tracks if tr.net} | {z.net for z in self.board.zones if z.net}
+        matched_net = None
+        if target in all_nets:
+            matched_net = target
+        else:
+            for part in re.split(r"\s+/\s+|\s+", target.strip()):
+                clean = part.strip("()")
+                if clean in all_nets:
+                    matched_net = clean
+                    break
+        if matched_net:
+            self.highlighted_net = matched_net
+            xs, ys = [], []
+            for tr in self.board.tracks:
+                if tr.net == matched_net:
+                    xs.extend([tr.start[0], tr.end[0]])
+                    ys.extend([tr.start[1], tr.end[1]])
+            if xs and ys:
+                self._center_world_box(min(xs), min(ys), max(xs), max(ys))
+            else:
+                self.update()
+            return True
+
+        # 3. Try matching Keepout #N
+        m_ko = re.search(r"Keepout\s*#(\d+)", target, re.IGNORECASE)
+        if m_ko:
+            idx = int(m_ko.group(1)) - 1
+            if 0 <= idx < len(self.board.keepouts):
+                ko = self.board.keepouts[idx]
+                xs = [pt[0] for pt in ko.points]
+                ys = [pt[1] for pt in ko.points]
+                self._center_world_box(min(xs), min(ys), max(xs), max(ys))
+                return True
+
+        return False
 
     def _w2s(self, x: float, y: float) -> QPointF:
         if self.flip_bottom and self.board:
@@ -510,6 +533,19 @@ class Board2DWidget(QWidget):
                         p.restore()
             p.restore()
 
+        # 3b. Keepout / Antenna Areas
+        for ko in self.board.keepouts:
+            if ko.layer not in self.visible_layers or len(ko.points) < 3:
+                continue
+            ko_poly = QPolygonF([self._w2s(x, y) for x, y in ko.points])
+            p.setBrush(QBrush(QColor(248, 81, 73, 45), Qt.BDiagPattern))
+            p.setPen(QPen(QColor("#f85149"), 1.5, Qt.DashLine))
+            p.drawPolygon(ko_poly, Qt.OddEvenFill)
+            if self.zoom >= 6.0:
+                p.setPen(QColor("#ff7b72"))
+                p.setFont(QFont("Monospace", 7, QFont.Weight.Bold))
+                p.drawText(ko_poly.boundingRect(), Qt.AlignCenter, "KEEPOUT")
+
         # 4. Multi-Layer Tracks + Current Flow + Packet Animation
         alpha_tr = int(self.cfg.track_opacity * 255)
         t_lo, t_hi = self.cfg.resolve_thermal_legend_range(self.board)
@@ -643,6 +679,15 @@ class Board2DWidget(QWidget):
                 p.setFont(QFont("Sans", 8, QFont.Bold))
                 p.drawText(rect.topLeft() + QPointF(0, -4), f"POP #{ev.rank} {comp.ref}")
 
+        # 6b. Clearance Violation Markers
+        for viol in self.board.clearance_violations:
+            if viol.layer not in self.visible_layers:
+                continue
+            vpt = self._w2s(*viol.xy)
+            p.setPen(QPen(QColor("#f85149"), 2.0))
+            p.setBrush(QBrush(QColor(248, 81, 73, 55)))
+            p.drawEllipse(vpt, 7.0, 7.0)
+
         # 7. Thermal Heatmap Overlay (EXACTLY MIRRORED when Flip Bottom is ON!)
         if self.view_mode == "Thermal Heatmap" and self._thermal_pixmap:
             p.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -654,15 +699,6 @@ class Board2DWidget(QWidget):
                 p.setPen(QPen(QColor("#ffffff"), 2)); p.setBrush(Qt.NoBrush); p.drawEllipse(hpt, 8, 8)
                 p.setFont(QFont("Monospace", 9, QFont.Bold))
                 p.drawText(hpt + QPointF(10, -4), f"MAX {self.board.thermal.max_temp_c:.1f}°C")
-
-        # 7b. Copper Clearance Markers in Verification Status mode
-        if self.view_mode == "Verification Status" and self.board.clearance_violations:
-            p.setPen(QPen(QColor("#ff7b72"), 2.0, Qt.DashLine))
-            p.setBrush(QBrush(QColor(248, 81, 73, 55)))
-            for viol in self.board.clearance_violations:
-                if viol.layer in self.visible_layers:
-                    vpt = self._w2s(viol.xy[0], viol.xy[1])
-                    p.drawEllipse(vpt, 10.0, 10.0)
 
         self._draw_legend(p)
 
@@ -688,13 +724,9 @@ class Board2DWidget(QWidget):
                 f"Temp: {tc:.1f} °C (@ {self.cfg.sim_vin_v:.1f}V, {self.cfg.sim_iload_a:.1f}A, {dur})",
                 f"Power: {pw:.3f} W | Power-net I≈{net_i[1]:.2f} A ({net_i[0]}) | Vmax: {c.voltage_rating_v or '-'} V",
             ]
-            if c.measured_temp_c is not None or c.measured_voltage_v is not None:
-                m_t = f"{c.measured_temp_c:.1f}°C" if c.measured_temp_c is not None else "-"
-                m_v = f"{c.measured_voltage_v:.2f}V" if c.measured_voltage_v is not None else "-"
-                lines.append(f"Lab Measured: V={m_v} | T={m_t}")
             if ev:
                 lines.append(f"#{ev.rank} {ev.reason}")
-            tw, th = 295, 17 * len(lines) + 12
+            tw, th = 290, 17 * len(lines) + 12
             tx = min(self.width() - tw - 10, self._hover_pos.x() + 16)
             ty = min(self.height() - th - 10, self._hover_pos.y() + 16)
             p.setBrush(QBrush(QColor(18, 22, 29, 240)))

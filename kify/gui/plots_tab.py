@@ -12,9 +12,7 @@ from ..physics import compute_thermal_sweep
 
 
 class ThermalPlotCanvas(QWidget):
-    """Pure-Qt interactive T(I) thermal sweep plot with crosshair & component readout."""
-
-    componentHovered = Signal(object)
+    """Pure-Qt interactive T(I) thermal sweep plot widget with crosshair cursor readout."""
 
     def __init__(self, cfg: KifyConfig, parent=None):
         super().__init__(parent)
@@ -24,6 +22,7 @@ class ThermalPlotCanvas(QWidget):
         self.curves: dict[str, list[float]] = {}
         self.visible_curves: set[str] | None = None
         self._hover_pos: QPointF | None = None
+        self._last_plot_rect = QRectF()
         self.setMinimumHeight(420)
         self.setMouseTracking(True)
 
@@ -60,45 +59,45 @@ class ThermalPlotCanvas(QWidget):
         nearest = min(range(len(self.currents)), key=lambda index: abs(self.currents[index] - operating_current))
         return values[nearest]
 
-    def _interpolate_at_current(self, name: str, current_a: float) -> float | None:
-        ys = self.curves.get(name)
-        xs = self.currents
-        if not ys or len(ys) != len(xs):
-            return None
-        if current_a <= xs[0]:
-            return ys[0]
-        if current_a >= xs[-1]:
-            return ys[-1]
-        for i in range(len(xs) - 1):
-            x0, x1 = xs[i], xs[i + 1]
-            if x0 <= current_a <= x1:
-                span = max(1e-9, x1 - x0)
-                t = (current_a - x0) / span
-                return ys[i] + t * (ys[i + 1] - ys[i])
-        return ys[-1]
-
     def curve_color(self, name: str) -> QColor:
-        palette = ["#ff7b72", "#79c0ff", "#56d364", "#e3b341", "#d2a8ff", "#ffffff", "#39c5cf", "#ffa657"]
+        palette = ["#ff7b72", "#79c0ff", "#56d364", "#e3b341", "#d2a8ff", "#ffffff"]
         names = list(self.curves)
         return QColor(palette[names.index(name) % len(palette)])
 
     def mouseMoveEvent(self, event):
         self._hover_pos = event.position()
-        self.update()
+        if self.curves:
+            self.update()
 
     def leaveEvent(self, event):
         self._hover_pos = None
         self.update()
+
+    @staticmethod
+    def _interpolate_y(xs: list[float], ys: list[float], x_target: float) -> float:
+        if not xs or not ys:
+            return 0.0
+        if x_target <= xs[0]:
+            return ys[0]
+        if x_target >= xs[-1]:
+            return ys[-1]
+        for i in range(len(xs) - 1):
+            if xs[i] <= x_target <= xs[i + 1]:
+                span = max(1e-9, xs[i + 1] - xs[i])
+                f = (x_target - xs[i]) / span
+                return ys[i] + f * (ys[i + 1] - ys[i])
+        return ys[-1]
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor("#0d1117"))
 
-        pad_l, pad_r, pad_t, pad_b = 62, 24, 34, 42
+        pad_l, pad_r, pad_t, pad_b = 58, 24, 34, 44
         w = max(50, self.width() - pad_l - pad_r)
         h = max(50, self.height() - pad_t - pad_b)
         plot = QRectF(pad_l, pad_t, w, h)
+        self._last_plot_rect = plot
 
         p.setPen(QColor("#e6edf3"))
         p.setFont(QFont("Sans", 10, QFont.Bold))
@@ -131,7 +130,6 @@ class ThermalPlotCanvas(QWidget):
             sy = plot.bottom() - (yv - y_min) / max(1e-6, y_max - y_min) * plot.height()
             return QPointF(sx, sy)
 
-        # Grid & Axis Labels
         p.setPen(QPen(QColor("#21262d"), 1))
         for i in range(6):
             yv = y_min + i * (y_max - y_min) / 5.0
@@ -165,100 +163,62 @@ class ThermalPlotCanvas(QWidget):
         op_x = map_pt(self.cfg.sim_iload_a, y_min).x()
         p.drawLine(QPointF(op_x, plot.top()), QPointF(op_x, plot.bottom()))
         p.drawText(
-            QPointF(min(op_x + 4, plot.right() - 125), plot.top() + 14),
+            QPointF(min(op_x + 4, plot.right() - 112), plot.top() + 12),
             f"Operating: {self.cfg.sim_iload_a:.2f} A",
         )
 
-        # Determine hovered curve if cursor is inside plot area
-        hovered_name: str | None = None
-        hover_i: float | None = None
-        hover_vals: list[tuple[str, float, QPointF]] = []
-
-        if self._hover_pos is not None and plot.contains(self._hover_pos):
-            frac_x = (self._hover_pos.x() - plot.left()) / max(1e-6, plot.width())
-            hover_i = x_min + max(0.0, min(1.0, frac_x)) * (x_max - x_min)
-            for name in visible_curves:
-                t_val = self._interpolate_at_current(name, hover_i)
-                if t_val is not None:
-                    hover_vals.append((name, t_val, map_pt(hover_i, t_val)))
-            if hover_vals:
-                hovered_name = min(
-                    hover_vals,
-                    key=lambda item: abs(item[2].y() - self._hover_pos.y()),
-                )[0]
-                if self.board and hovered_name in self.board.components:
-                    self.componentHovered.emit(self.board.components[hovered_name])
-
-        # Draw curves (highlight the hovered series)
         for name, ys in visible_curves.items():
             col = self.curve_color(name)
-            is_hi = name == hovered_name
-            width = 3.4 if is_hi else (2.4 if name == "Board Max" else 1.7)
-            p.setPen(QPen(col, width))
+            p.setPen(QPen(col, 2.6 if name == "Board Max" else 1.8))
             pts = [map_pt(x, y) for x, y in zip(self.currents, ys)]
             for a, b in zip(pts[:-1], pts[1:]):
                 p.drawLine(a, b)
 
-        # Draw Crosshair & Floating Component Readout Card
-        if self._hover_pos is not None and plot.contains(self._hover_pos) and hover_i is not None and hover_vals:
-            cx = self._hover_pos.x()
-            cy = self._hover_pos.y()
+        # Interactive Crosshair Cursor + Live Component Temperature Readout
+        if self._hover_pos is not None and plot.contains(self._hover_pos):
+            hx = self._hover_pos.x()
+            hy = self._hover_pos.y()
+            hover_i = x_min + (hx - plot.left()) / max(1e-6, plot.width()) * (x_max - x_min)
+            hover_i = max(x_min, min(x_max, hover_i))
 
-            # Crosshair lines
-            ch_pen = QPen(QColor(210, 220, 235, 165), 1.0, Qt.DashLine)
-            p.setPen(ch_pen)
-            p.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()))
-            p.drawLine(QPointF(plot.left(), cy), QPointF(plot.right(), cy))
+            cross_pen = QPen(QColor(148, 163, 184, 175), 1.0, Qt.DashLine)
+            p.setPen(cross_pen)
+            p.drawLine(QPointF(hx, plot.top()), QPointF(hx, plot.bottom()))
+            p.drawLine(QPointF(plot.left(), hy), QPointF(plot.right(), hy))
 
-            # Center crosshair target ring
-            p.setPen(QPen(QColor("#58a6ff"), 1.3))
-            p.setBrush(Qt.NoBrush)
-            p.drawEllipse(QPointF(cx, cy), 5.0, 5.0)
-
-            # Dots on all visible curves at hovered current I
-            snapped_pt: QPointF | None = None
-            for name, _t_val, pt in hover_vals:
+            readings: list[tuple[float, str, QColor]] = []
+            for name, ys in visible_curves.items():
+                t_val = self._interpolate_y(self.currents, ys, hover_i)
                 col = self.curve_color(name)
-                if name == hovered_name:
-                    snapped_pt = pt
-                    p.setPen(QPen(QColor("#ffffff"), 2.0))
-                    p.setBrush(QBrush(col))
-                    p.drawEllipse(pt, 5.5, 5.5)
-                else:
-                    p.setPen(Qt.NoPen)
-                    p.setBrush(QBrush(col))
-                    p.drawEllipse(pt, 3.0, 3.0)
+                pt = map_pt(hover_i, t_val)
+                p.setPen(QPen(QColor("#0d1117"), 1.2))
+                p.setBrush(QBrush(col))
+                p.drawEllipse(pt, 4.0, 4.0)
+                readings.append((t_val, name, col))
 
-            # Floating tooltip card near crosshair
-            sorted_vals = sorted(hover_vals, key=lambda item: (item[0] != hovered_name, -item[1]))
-            shown = sorted_vals[:8]
-            card_lines: list[tuple[QColor, str, bool]] = [
-                (QColor("#58a6ff"), f"Load Current: {hover_i:.2f} A  (Vin={self.cfg.sim_vin_v:.1f} V)", True)
-            ]
-            for name, t_val, _pt in shown:
-                comp = self.board.components.get(name) if self.board else None
-                desc = f"{name} ({comp.value[:14]})" if comp else name
-                prefix = "▶ " if name == hovered_name else "  "
-                card_lines.append((self.curve_color(name), f"{prefix}{desc}: {t_val:.1f} °C", name == hovered_name))
-
-            card_w = 275
-            card_h = 16 * len(card_lines) + 12
-            anchor_y = snapped_pt.y() if snapped_pt is not None else cy
-            tx = cx + 14 if (cx + 14 + card_w <= plot.right()) else max(plot.left() + 4, cx - card_w - 14)
-            ty = max(plot.top() + 4, min(plot.bottom() - card_h - 4, anchor_y - card_h * 0.4))
+            readings.sort(key=lambda item: item[0], reverse=True)
+            top_items = readings[:8]
+            box_w = 245
+            box_h = 26 + 16 * len(top_items)
+            bx = hx + 14 if (hx + 14 + box_w) <= plot.right() else max(plot.left() + 4, hx - box_w - 14)
+            by = min(plot.bottom() - box_h - 4, max(plot.top() + 4, hy - box_h / 2.0))
 
             p.setBrush(QBrush(QColor(13, 17, 23, 240)))
-            p.setPen(QPen(QColor("#58a6ff"), 1.3))
-            p.drawRoundedRect(QRectF(tx, ty, card_w, card_h), 6, 6)
-
-            for idx, (col, text, bold) in enumerate(card_lines):
+            p.setPen(QPen(QColor("#58a6ff"), 1.2))
+            p.drawRoundedRect(QRectF(bx, by, box_w, box_h), 5, 5)
+            p.setPen(QColor("#79c0ff"))
+            p.setFont(QFont("Monospace", 8, QFont.Bold))
+            p.drawText(QPointF(bx + 8, by + 16), f"Load Current: {hover_i:.2f} A  (Vin={self.cfg.sim_vin_v:.1f} V)")
+            p.setFont(QFont("Monospace", 8))
+            for idx, (t_val, name, col) in enumerate(top_items):
+                comp = self.board.components.get(name) if self.board else None
+                disp = f"{name} ({comp.value[:14]})" if comp else name
                 p.setPen(col)
-                p.setFont(QFont("Monospace", 8, QFont.Bold if bold else QFont.Normal))
-                p.drawText(QPointF(tx + 8, ty + 16 + idx * 16), text)
+                p.drawText(QPointF(bx + 8, by + 33 + idx * 16), f"• {disp}: {t_val:.1f} °C")
 
 
 class SimulationAndProofsTab(QWidget):
-    """Explicit operating-point inputs, large interactive thermal plots, and physics proofs."""
+    """Explicit operating-point inputs, large interactive thermal plot, and editable physics formulas."""
 
     simulationChanged = Signal()
     exportPlotRequested = Signal()
@@ -271,13 +231,9 @@ class SimulationAndProofsTab(QWidget):
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
 
         ctrl_box = QGroupBox("Live Operating Point & PCB Substrate")
         ctrl_lay = QVBoxLayout(ctrl_box)
-        ctrl_lay.setContentsMargins(8, 6, 8, 6)
-        ctrl_lay.setSpacing(4)
         self.vin_input = self._number_input(0.1, 100.0, self.cfg.sim_vin_v, 2, " V")
         self.current_input = self._number_input(0.1, 15.0, self.cfg.sim_iload_a, 2, " A")
         self.ambient_input = self._number_input(-20.0, 85.0, self.cfg.ambient_temp_c, 1, " °C")
@@ -288,10 +244,10 @@ class SimulationAndProofsTab(QWidget):
         self.sub_cb.addItems(list(PCB_SUBSTRATES.keys()))
         self.sub_cb.setCurrentText(self.cfg.substrate)
         self.sub_cb.setMinimumWidth(190)
-        self.vin_input.setFixedWidth(110)
-        self.current_input.setFixedWidth(110)
-        self.ambient_input.setFixedWidth(110)
-        self.runtime_input.setFixedWidth(110)
+        self.vin_input.setFixedWidth(115)
+        self.current_input.setFixedWidth(115)
+        self.ambient_input.setFixedWidth(115)
+        self.runtime_input.setFixedWidth(115)
         inputs = QHBoxLayout()
         for label, widget in (
             ("Vin", self.vin_input),
@@ -324,20 +280,14 @@ class SimulationAndProofsTab(QWidget):
         ctrl_lay.addLayout(actions)
         root.addWidget(ctrl_box)
 
-        # Vertical splitter: large dominant thermal plot on top, compact proofs & formulas below
-        main_split = QSplitter(Qt.Vertical)
-
+        split = QSplitter(Qt.Horizontal)
         self.canvas = ThermalPlotCanvas(self.cfg)
         plot_panel = QWidget()
         plot_layout = QHBoxLayout(plot_panel)
         plot_layout.setContentsMargins(0, 0, 0, 0)
-        plot_layout.setSpacing(6)
         plot_layout.addWidget(self.canvas, 5)
-
-        series_box = QGroupBox("Series · @ Operating Point")
-        series_box.setMaximumWidth(310)
+        series_box = QGroupBox("Series @ Operating Point")
         series_layout = QVBoxLayout(series_box)
-        series_layout.setContentsMargins(6, 6, 6, 6)
         series_actions = QHBoxLayout()
         show_all_button = QPushButton("Show all")
         hide_all_button = QPushButton("Hide all")
@@ -347,28 +297,22 @@ class SimulationAndProofsTab(QWidget):
         series_actions.addWidget(hide_all_button)
         series_layout.addLayout(series_actions)
         self.curve_list = QListWidget()
+        self.curve_list.setMinimumWidth(210)
         self.curve_list.itemChanged.connect(self._update_visible_curves)
         series_layout.addWidget(self.curve_list)
         plot_layout.addWidget(series_box, 2)
-        main_split.addWidget(plot_panel)
+        split.addWidget(plot_panel)
 
-        bottom_panel = QWidget()
-        bottom_layout = QHBoxLayout(bottom_panel)
-        bottom_layout.setContentsMargins(0, 0, 0, 0)
-        bottom_layout.setSpacing(6)
-
-        proofs_box = QGroupBox("Engineering & Physics Proofs (Live Substituted Values)")
-        proofs_lay = QVBoxLayout(proofs_box)
-        proofs_lay.setContentsMargins(6, 6, 6, 6)
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.addWidget(QLabel("<b>Engineering & Physics Proofs (Live Substituted Values):</b>"))
         self.proofs_view = QTextEdit()
         self.proofs_view.setReadOnly(True)
         self.proofs_view.setStyleSheet("font-family: Monospace; font-size: 11px;")
-        proofs_lay.addWidget(self.proofs_view)
-        bottom_layout.addWidget(proofs_box, 3)
+        rv.addWidget(self.proofs_view, 2)
 
         fbox = QGroupBox("Formula Overrides (AST Safe Math)")
         fl = QFormLayout(fbox)
-        fl.setContentsMargins(6, 6, 6, 6)
         self.ed_z0 = QLineEdit(self.cfg.formula_z0_microstrip)
         self.ed_amp = QLineEdit(self.cfg.formula_ipc_ampacity)
         self.ed_fb = QLineEdit(self.cfg.formula_fb_vout)
@@ -379,11 +323,13 @@ class SimulationAndProofsTab(QWidget):
         fl.addRow("IPC Ampacity:", self.ed_amp)
         fl.addRow("Buck Vout:", self.ed_fb)
         fl.addRow(btn_apply_f)
-        bottom_layout.addWidget(fbox, 2)
+        rv.addWidget(fbox, 1)
 
-        main_split.addWidget(bottom_panel)
-        main_split.setSizes([640, 195])
-        root.addWidget(main_split, 1)
+        split.addWidget(right)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setSizes([960, 380])
+        root.addWidget(split, 1)
 
     @staticmethod
     def _number_input(

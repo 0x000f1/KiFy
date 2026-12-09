@@ -24,7 +24,6 @@ class Board3DWidget(QWidget):
         self.render_mode: str = "3D Standard"
         self.explode_mm: float = 0.0
         self.selected_ref: Optional[str] = None
-        self.highlighted_net: Optional[str] = None
 
         self.yaw: float = -35.0
         self.pitch: float = 52.0
@@ -160,22 +159,26 @@ class Board3DWidget(QWidget):
             p.setPen(QPen(QColor(self.cfg.layer_colors.get(lname, "#94a3b8")), 1.6))
             p.drawPolygon(QPolygonF(corners))
 
-            # Full-vertex OddEvenFill copper zones so KiCad keyhole cutouts render cleanly without diagonal artifacts
+            # Full exact KiCad filled_polygon vertices (no decimation) with OddEvenFill so cutouts stay clean
             if self.cfg.show_zones:
                 base_zc = QColor(self.cfg.layer_colors.get(lname, "#64748b"))
-                p.setPen(Qt.NoPen)
+                zc = QColor(base_zc)
+                zc.setAlpha(int(self.cfg.zone_opacity * 235))
+                edge_c = QColor(base_zc)
+                edge_c.setAlpha(110)
+                p.setBrush(QBrush(zc))
+                p.setPen(QPen(edge_c, 0.6))
                 for zn in self.board.zones:
                     if zn.layer == lname and len(zn.points) >= 3:
-                        hi = bool(self.highlighted_net and zn.net == self.highlighted_net)
-                        if hi:
-                            zc = QColor("#ffef5a")
-                            zc.setAlpha(165)
-                        else:
-                            zc = QColor(base_zc)
-                            zc.setAlpha(28 if self.highlighted_net else 72)
-                        p.setBrush(QBrush(zc))
-                        poly = QPolygonF([self._project(x, y, z + 0.02) for x, y in zn.points])
-                        p.drawPolygon(poly, Qt.OddEvenFill)
+                        poly_3d = QPolygonF([self._project(x, y, z + 0.02) for x, y in zn.points])
+                        p.drawPolygon(poly_3d, Qt.OddEvenFill)
+
+            # Render keepout / antenna areas on matching layer
+            for ko in self.board.keepouts:
+                if ko.layer == lname and len(ko.points) >= 3:
+                    p.setBrush(QBrush(QColor(248, 81, 73, 55), Qt.BDiagPattern))
+                    p.setPen(QPen(QColor("#f85149"), 1.2, Qt.DashLine))
+                    p.drawPolygon(QPolygonF([self._project(x, y, z + 0.03) for x, y in ko.points]), Qt.OddEvenFill)
 
             if self.explode_mm > 1.0:
                 p.setPen(QColor(self.cfg.layer_colors.get(lname, "#e6edf3")))
@@ -189,9 +192,7 @@ class Board3DWidget(QWidget):
             for tr in self.board.tracks:
                 if tr.layer != lname:
                     continue
-                if self.highlighted_net and tr.net == self.highlighted_net:
-                    c = QColor("#ffef5a")
-                elif self.render_mode == "3D Impedance":
+                if self.render_mode == "3D Impedance":
                     if self.cfg.legend_impedance_mode == "target":
                         c = impedance_color(
                             tr.impedance_ohm,
@@ -209,7 +210,7 @@ class Board3DWidget(QWidget):
                     c = thermal_color(self.cfg.ambient_temp_c + tr.temp_rise_c, t_lo, t_hi)
                 else:
                     c = QColor(self.cfg.layer_colors.get(lname, "#cbd5e1"))
-                c.setAlpha(45 if (self.highlighted_net and tr.net != self.highlighted_net) else 220)
+                c.setAlpha(215)
                 p.setPen(QPen(c, max(1.0, tr.width_mm * self.zoom * 0.75)))
                 p1, p2 = self._project(tr.start[0], tr.start[1], z + 0.05), self._project(tr.end[0], tr.end[1], z + 0.05)
                 p.drawLine(p1, p2)
