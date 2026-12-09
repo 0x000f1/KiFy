@@ -1,3 +1,4 @@
+import csv
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -108,6 +109,9 @@ class Via:
     drill_mm: float
     layers: Tuple[str, str]
     net: str
+    max_current_a: float = 1.5
+    sim_current_a: float = 0.0
+    is_thermal: bool = False
 
 
 @dataclass
@@ -146,6 +150,30 @@ class ThermalResult:
 
 
 @dataclass
+class DiffPairResult:
+    pair_name: str
+    pos_net: str
+    neg_net: str
+    layer: str
+    z_diff_ohm: float
+    target_ohm: float
+    spacing_mm: float
+    width_mm: float
+
+
+@dataclass
+class ClearanceViolation:
+    net_a: str
+    net_b: str
+    layer: str
+    measured_mm: float
+    required_mm: float
+    voltage_diff_v: float
+    xy: Tuple[float, float]
+    details: str
+
+
+@dataclass
 class BoardModel:
     file_path: str
     title: str = ""
@@ -162,6 +190,7 @@ class BoardModel:
     schematic_netlist_source: str = ""
     schematic_net_by_pin: Dict[str, str] = field(default_factory=dict)
     schematic_net_pintypes: Dict[str, str] = field(default_factory=dict)
+    hierarchical_sheets: List[str] = field(default_factory=list)
     thermal: Optional[ThermalResult] = None
     proofs: List[Tuple[str, str, str]] = field(default_factory=list)
     project_file_path: str = ""
@@ -170,6 +199,10 @@ class BoardModel:
     project_netclasses: Dict[str, Dict[str, float]] = field(default_factory=dict)
     project_netclass_assignments: Dict[str, str] = field(default_factory=dict)
     text_variables: Dict[str, str] = field(default_factory=dict)
+    rail_ir_drop_v: Dict[str, float] = field(default_factory=dict)
+    comp_supply_voltage_v: Dict[str, float] = field(default_factory=dict)
+    diff_pair_results: List[DiffPairResult] = field(default_factory=list)
+    clearance_violations: List[ClearanceViolation] = field(default_factory=list)
 
 
 @dataclass
@@ -181,6 +214,37 @@ class CheckResult:
     measured: str
     expected: str
     details: str
+
+
+def import_measured_csv(board: BoardModel, csv_path: Path) -> int:
+    """Imports lab measurements (columns: ref, voltage_v, temp_c) onto matching components."""
+    updated = 0
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            norm = {k.strip().lower(): (v.strip() if v is not None else "") for k, v in row.items() if k}
+            ref = norm.get("ref") or norm.get("reference") or norm.get("designator")
+            if not ref or ref not in board.components:
+                continue
+            comp = board.components[ref]
+            v_str = norm.get("voltage_v") or norm.get("measured_voltage_v") or norm.get("voltage")
+            t_str = norm.get("temp_c") or norm.get("measured_temp_c") or norm.get("temperature_c") or norm.get("temp")
+            changed = False
+            if v_str:
+                try:
+                    comp.measured_voltage_v = float(v_str)
+                    changed = True
+                except ValueError:
+                    pass
+            if t_str:
+                try:
+                    comp.measured_temp_c = float(t_str)
+                    changed = True
+                except ValueError:
+                    pass
+            if changed:
+                updated += 1
+    return updated
 
 
 def sidecar_db_path(pcb_path: str | Path) -> Path:

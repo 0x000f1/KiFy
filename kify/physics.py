@@ -1,11 +1,14 @@
 import ast
+from collections import defaultdict
 import math
 import operator
-from typing import Dict, List, Tuple
+import re
+from typing import Dict, List, Optional, Tuple
 
+from .clearance import analyze_copper_clearance
 from .config import KifyConfig
-from .models import BoardModel, ThermalResult
-from .signal_sim import simulated_net_current_a
+from .models import BoardModel, DiffPairResult, ThermalResult
+from .signal_sim import classify_net, simulated_net_current_a
 
 CU_RESISTIVITY_OHM_MM = 1.68e-5
 _SAFE_MATH = {
@@ -106,12 +109,38 @@ def calc_track_impedance_ohm(w_mm: float, t_mm: float, h_mm: float, er: float, s
     return max(10.0, min(180.0, z0))
 
 
+def calc_differential_impedance_ohm(
+    w_mm: float, s_mm: float, t_mm: float, h_mm: float, er: float, stripline: bool, cfg: KifyConfig
+) -> float:
+    """Edge-coupled microstrip / stripline differential impedance Zdiff (Wadell / IPC-2141)."""
+    z0 = calc_track_impedance_ohm(w_mm, t_mm, h_mm, er, stripline, cfg)
+    s = max(0.05, s_mm)
+    h = max(0.05, h_mm)
+    if not stripline:
+        coupling = 1.0 - 0.48 * math.exp(-0.96 * (s / h))
+    else:
+        b = 2.0 * h + max(0.01, t_mm)
+        coupling = 1.0 - 0.347 * math.exp(-2.9 * (s / max(0.05, b)))
+    z_diff = 2.0 * z0 * max(0.35, min(1.0, coupling))
+    return max(20.0, min(260.0, z_diff))
+
+
 def calc_ipc_ampacity(w_mm: float, t_mm: float, is_outer: bool, delta_t_c: float, cfg: KifyConfig) -> float:
     area_sqmil = max(0.1, (w_mm / 0.0254) * (t_mm / 0.0254))
     k = 0.048 if is_outer else 0.024
     dT = max(1.0, delta_t_c)
     default_i = k * (dT ** 0.44) * (area_sqmil ** 0.725)
     return safe_eval_formula(cfg.formula_ipc_ampacity, {"k": k, "dT": dT, "area_sqmil": area_sqmil}, default_i)
+
+
+def calc_via_ampacity_a(drill_mm: float, delta_t_c: float, cfg: KifyConfig, plating_mm: float = 0.025) -> float:
+    """IPC-2221 copper barrel cross-section ampacity for plated through-hole vias."""
+    d_in = max(0.05, drill_mm) / 0.0254
+    p_in = max(0.01, plating_mm) / 0.0254
+    area_sqmil = max(0.5, math.pi * d_in * p_in)
+    dT = max(1.0, delta_t_c)
+    default_i = 0.048 * (dT ** 0.44) * (area_sqmil ** 0.725)
+    return safe_eval_formula(cfg.formula_ipc_ampacity, {"k": 0.048, "dT": dT, "area_sqmil": area_sqmil}, default_i)
 
 
 def transient_thermal_factor(duration_min: float) -> float:
@@ -143,6 +172,281 @@ def scaled_comp_power(comp, vin_v: float, iload_a: float) -> float:
     return base_p
 
 
+def _solve_linear_system(matrix: List[List[float]], rhs: List[float]) -> Optional[List[float]]:
+    """Gaussian elimination with partial pivoting for small/medium nodal conductance matrices."""
+    n = len(rhs)
+    if n == 0:
+        return []
+    aug = [row[:] + [rhs[i]] for i, row in enumerate(matrix)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot][col]) < 1e-12:
+            return None
+        if pivot != col:
+            aug[col], aug[pivot] = aug[pivot], aug[col]
+        div = aug[col][col]
+        for c in range(col, n + 1):
+            aug[col][c] /= div
+        for r in range(n):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if abs(factor) < 1e-15:
+                continue
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+    return [aug[i][n] for i in range(n)]
+
+
+def solve_dc_ir_drop(board: BoardModel, cfg: KifyConfig) -> None:
+    """Solves branch currents and worst-case DC IR-drop on routed power rails."""
+    board.rail_ir_drop_v.clear()
+    board.comp_supply_voltage_v.clear()
+
+    tracks_by_net: Dict[str, List[int]] = defaultdict(list)
+    for idx, tr in enumerate(board.tracks):
+        if tr.net:
+            tracks_by_net[tr.net].append(idx)
+
+    vias_by_net: Dict[str, List[int]] = defaultdict(list)
+    for idx, via in enumerate(board.vias):
+        if via.net:
+            vias_by_net[via.net].append(idx)
+            via.sim_current_a = 0.0
+
+    for rail_net, nominal_v in sorted(board.rail_voltages.items()):
+        if rail_net.upper() in ("GND", "PGND", "AGND", "VSS"):
+            continue
+        tr_indices = tracks_by_net.get(rail_net, [])
+        if not tr_indices:
+            continue
+
+        total_rail_i = simulated_net_current_a(rail_net, board, cfg)
+        if total_rail_i <= 1e-4:
+            continue
+
+        node_index: Dict[Tuple[float, float, str], int] = {}
+
+        def _nid(x: float, y: float, layer: str) -> int:
+            key = (round(x, 2), round(y, 2), layer)
+            idx = node_index.get(key)
+            if idx is None:
+                idx = len(node_index)
+                node_index[key] = idx
+            return idx
+
+        edges: List[Tuple[int, int, float, str, int]] = []
+        for t_idx in tr_indices:
+            tr = board.tracks[t_idx]
+            u = _nid(tr.start[0], tr.start[1], tr.layer)
+            v = _nid(tr.end[0], tr.end[1], tr.layer)
+            if u != v:
+                r_ohm = max(1e-5, tr.resistance_mohm / 1000.0)
+                edges.append((u, v, r_ohm, "track", t_idx))
+
+        for v_idx in vias_by_net.get(rail_net, []):
+            via = board.vias[v_idx]
+            via_r = max(5e-4, 0.002 / max(0.15, via.drill_mm))
+            for i in range(len(board.copper_layers) - 1):
+                u = _nid(via.x, via.y, board.copper_layers[i])
+                v = _nid(via.x, via.y, board.copper_layers[i + 1])
+                if u != v:
+                    edges.append((u, v, via_r, "via", v_idx))
+
+        if not edges or len(node_index) < 2 or len(node_index) > 350:
+            continue
+
+        source_nodes: set[int] = set()
+        sink_nodes_by_comp: Dict[str, int] = {}
+
+        def _nearest_node(px: float, py: float, preferred_layer: str) -> Optional[int]:
+            best_id = None
+            best_d = 0.65
+            for (nx_c, ny_c, nlay), nid in node_index.items():
+                if nlay != preferred_layer:
+                    continue
+                d = math.hypot(nx_c - px, ny_c - py)
+                if d < best_d:
+                    best_d = d
+                    best_id = nid
+            if best_id is not None:
+                return best_id
+            for (nx_c, ny_c, _nlay), nid in node_index.items():
+                d = math.hypot(nx_c - px, ny_c - py)
+                if d < best_d:
+                    best_d = d
+                    best_id = nid
+            return best_id
+
+        for ref, comp in board.components.items():
+            for pin in comp.pins:
+                if pin.net != rail_net:
+                    continue
+                nid = _nearest_node(pin.x, pin.y, pin.layer)
+                if nid is None:
+                    continue
+                is_source = (
+                    pin.role in ("power_out", "sw")
+                    or (comp.category in ("connector", "fuse", "shunt_resistor", "mosfet", "schottky_diode")
+                        and ("V_IN" in rail_net.upper() or "V_PROTECTED" in rail_net.upper()))
+                )
+                if is_source:
+                    source_nodes.add(nid)
+                else:
+                    sink_nodes_by_comp[ref] = nid
+
+        if not source_nodes:
+            source_nodes.add(0)
+        sinks = {ref: nid for ref, nid in sink_nodes_by_comp.items() if nid not in source_nodes}
+        if not sinks:
+            continue
+
+        n_nodes = len(node_index)
+        g_mat = [[0.0] * n_nodes for _ in range(n_nodes)]
+        rhs = [0.0] * n_nodes
+
+        for u, v, r_ohm, _kind, _idx in edges:
+            g = 1.0 / r_ohm
+            g_mat[u][u] += g
+            g_mat[v][v] += g
+            g_mat[u][v] -= g
+            g_mat[v][u] -= g
+
+        # Tie disconnected components gently to nominal_v so matrix stays nonsingular
+        for i in range(n_nodes):
+            g_mat[i][i] += 1e-9
+            rhs[i] += 1e-9 * nominal_v
+
+        i_per_sink = total_rail_i / len(sinks)
+        for nid in sinks.values():
+            rhs[nid] -= i_per_sink
+
+        for src in source_nodes:
+            g_mat[src] = [0.0] * n_nodes
+            g_mat[src][src] = 1.0
+            rhs[src] = nominal_v
+
+        voltages = _solve_linear_system(g_mat, rhs)
+        if voltages is None:
+            continue
+
+        min_v = min(voltages[nid] for nid in sinks.values())
+        drop_v = max(0.0, nominal_v - min_v)
+        board.rail_ir_drop_v[rail_net] = drop_v
+
+        for ref, nid in sinks.items():
+            board.comp_supply_voltage_v[ref] = voltages[nid]
+
+        for u, v, r_ohm, kind, obj_idx in edges:
+            branch_i = abs(voltages[u] - voltages[v]) / r_ohm
+            if kind == "track":
+                tr = board.tracks[obj_idx]
+                tr.sim_current_a = max(1e-4, branch_i)
+                area_mm2 = max(1e-5, tr.width_mm * board.copper_thickness_mm.get(tr.layer, 0.035))
+                tr.current_density_a_mm2 = tr.sim_current_a / area_mm2
+                tr.temp_rise_c = min(140.0, ((tr.sim_current_a / max(0.05, tr.max_current_a)) ** 2) * cfg.ampacity_delta_t_c)
+            elif kind == "via":
+                via = board.vias[obj_idx]
+                via.sim_current_a = max(via.sim_current_a, branch_i)
+
+
+def compute_differential_pairs(board: BoardModel, cfg: KifyConfig) -> List[DiffPairResult]:
+    """Detects differential signal pairs and calculates coupled Zdiff from actual routed spacing."""
+    net_tracks: Dict[str, List] = defaultdict(list)
+    for tr in board.tracks:
+        if tr.net:
+            net_tracks[tr.net].append(tr)
+
+    all_nets = sorted(net_tracks)
+    paired: List[Tuple[str, str, str]] = []
+    used: set[str] = set()
+
+    for net in all_nets:
+        if net in used:
+            continue
+        upper = net.upper()
+        partner = None
+        pair_label = net
+        if upper.endswith("D+"):
+            cand = net[:-1] + "-"
+            if cand in net_tracks:
+                partner = cand
+                pair_label = net[:-1] + "±"
+        elif re.search(r"(?:_P|\+)$", upper):
+            base = net[:-2] if upper.endswith("_P") else net[:-1]
+            for suffix in ("_N", "_n", "-"):
+                if base + suffix in net_tracks:
+                    partner = base + suffix
+                    pair_label = base
+                    break
+        elif "CANH" in upper or upper.endswith("_H"):
+            cand = re.sub(r"CANH", "CANL", net, flags=re.IGNORECASE)
+            if cand == net and upper.endswith("_H"):
+                cand = net[:-2] + "_L"
+            if cand != net and cand in net_tracks:
+                partner = cand
+                pair_label = re.sub(r"CANH|_H$", "CAN", net, flags=re.IGNORECASE)
+
+        if partner and partner not in used:
+            used.add(net)
+            used.add(partner)
+            paired.append((pair_label, net, partner))
+
+    results: List[DiffPairResult] = []
+    for label, pos_net, neg_net in paired:
+        pos_segs = net_tracks[pos_net]
+        neg_segs = net_tracks[neg_net]
+        layer_counts: Dict[str, int] = defaultdict(int)
+        spacings: List[float] = []
+        widths: List[float] = []
+
+        for p_tr in pos_segs:
+            for n_tr in neg_segs:
+                if p_tr.layer != n_tr.layer:
+                    continue
+                mx1, my1 = 0.5 * (p_tr.start[0] + p_tr.end[0]), 0.5 * (p_tr.start[1] + p_tr.end[1])
+                mx2, my2 = 0.5 * (n_tr.start[0] + n_tr.end[0]), 0.5 * (n_tr.start[1] + n_tr.end[1])
+                center_d = math.hypot(mx2 - mx1, my2 - my1)
+                edge_gap = center_d - 0.5 * (p_tr.width_mm + n_tr.width_mm)
+                if 0.03 <= edge_gap <= 2.5:
+                    spacings.append(edge_gap)
+                    widths.append(0.5 * (p_tr.width_mm + n_tr.width_mm))
+                    layer_counts[p_tr.layer] += 1
+
+        if not spacings:
+            continue
+        spacings.sort()
+        widths.sort()
+        s_med = spacings[len(spacings) // 2]
+        w_med = widths[len(widths) // 2]
+        dom_layer = max(layer_counts, key=layer_counts.__getitem__)
+        t_mm = board.copper_thickness_mm.get(dom_layer, 0.035)
+        h_mm, er, is_strip = _dielectric_height_and_er(board, dom_layer, cfg)
+        z_diff = calc_differential_impedance_ohm(w_med, s_med, t_mm, h_mm, er, is_strip, cfg)
+
+        u_lbl = label.upper()
+        target = 90.0 if "USB" in u_lbl else (120.0 if "CAN" in u_lbl else 100.0)
+        nc_name = board.project_netclass_assignments.get(pos_net) or board.project_netclass_assignments.get(neg_net)
+        if nc_name and nc_name in board.project_netclasses:
+            nc = board.project_netclasses[nc_name]
+            if nc.get("diff_pair_width") and nc.get("diff_pair_gap"):
+                target = calc_differential_impedance_ohm(
+                    nc["diff_pair_width"], nc["diff_pair_gap"], t_mm, h_mm, er, is_strip, cfg
+                )
+
+        results.append(DiffPairResult(
+            pair_name=label,
+            pos_net=pos_net,
+            neg_net=neg_net,
+            layer=dom_layer,
+            z_diff_ohm=z_diff,
+            target_ohm=target,
+            spacing_mm=s_med,
+            width_mm=w_med,
+        ))
+    return results
+
+
 def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
     vin, iload = cfg.sim_vin_v, cfg.sim_iload_a
     for rn in list(board.rail_voltages.keys()):
@@ -162,6 +466,17 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
         tr.sim_current_a = sim_i
         tr.current_density_a_mm2 = sim_i / area_mm2
         tr.temp_rise_c = min(140.0, ((sim_i / max(0.05, tr.max_current_a)) ** 2) * cfg.ampacity_delta_t_c)
+
+    for via in board.vias:
+        via.max_current_a = calc_via_ampacity_a(via.drill_mm, cfg.via_max_temp_rise_c, cfg)
+        via.sim_current_a = simulated_net_current_a(via.net, board, cfg) if classify_net(via.net, board, cfg) == "POWER_FLAG" else 0.0
+
+    # Solve branched DC IR-drop and update actual branch currents on power rails
+    solve_dc_ir_drop(board, cfg)
+
+    # Compute coupled differential pair impedances & copper clearances
+    board.diff_pair_results = compute_differential_pairs(board, cfg)
+    board.clearance_violations = analyze_copper_clearance(board, cfg)
 
     # 2D Multi-Layer Copper-Weighted Finite-Difference Thermal Solver
     res = max(24, min(96, cfg.thermal_grid_res))
@@ -222,15 +537,32 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
             if p_w >= 1e-4:
                 power_grid[gy][gx] += p_w
 
+    hot_comps = []
     for comp in board.components.values():
         p_w = scaled_comp_power(comp, vin, iload)
         if p_w <= 0:
             continue
+        hot_comps.append(comp)
         total_power_w += p_w
         gx = int((comp.center_x - out.min_x) / dx)
         gy = int((comp.center_y - out.min_y) / dy)
         if 0 <= gx < nx and 0 <= gy < ny:
             power_grid[gy][gx] += p_w
+
+    # Thermal-via vertical copper stitching enhancement under dissipating components
+    thermal_via_count = 0
+    for via in board.vias:
+        near_hot = any(
+            (c.min_x - 1.5 <= via.x <= c.max_x + 1.5 and c.min_y - 1.5 <= via.y <= c.max_y + 1.5)
+            for c in hot_comps
+        )
+        via.is_thermal = near_hot
+        if near_hot:
+            thermal_via_count += 1
+        gx = int((via.x - out.min_x) / dx)
+        gy = int((via.y - out.min_y) / dy)
+        if 0 <= gx < nx and 0 <= gy < ny:
+            cu_weight[gy][gx] = min(4.5, cu_weight[gy][gx] + (0.35 if near_hot else 0.10))
 
     t_amb = cfg.ambient_temp_c
     temp = [[t_amb for _ in range(nx)] for _ in range(ny)]
@@ -288,15 +620,16 @@ def run_physics_simulation(board: BoardModel, cfg: KifyConfig) -> None:
     z0_s = calc_track_impedance_ohm(0.25, t_top, h_top, er_eff, False, cfg)
     i_s = calc_ipc_ampacity(0.25, t_top, True, cfg.ampacity_delta_t_c, cfg)
     dur_str = f"{cfg.sim_duration_min/60:.1f} h" if cfg.sim_duration_min >= 60 else f"{cfg.sim_duration_min:.0f} min"
+    ir_summary = ", ".join(f"{n}: ΔV={dv*1000:.1f}mV" for n, dv in sorted(board.rail_ir_drop_v.items())) or "N/A"
     board.proofs = [
-        ("1. Microstrip Impedance (IPC-2141)", f"Z0 = {cfg.formula_z0_microstrip}",
-         f"{cfg.substrate} (er={er_eff:.2f}), F.Cu t={t_top*1000:.1f}um, h={h_top:.4f}mm -> w=0.25mm: Z0={z0_s:.1f} Ohm"),
-        ("2. Trace Ampacity (IPC-2152 / 2221)", f"I_max = {cfg.formula_ipc_ampacity}",
-         f"k_outer=0.048, k_inner=0.024, dT={cfg.ampacity_delta_t_c:.1f}C -> 0.25mm F.Cu: I_max={i_s:.2f} A"),
+        ("1. Microstrip & Diff-Pair Impedance (IPC-2141)", f"Z0 = {cfg.formula_z0_microstrip} | Zdiff = 2·Z0·(1 - 0.48·exp(-0.96·s/h))",
+         f"{cfg.substrate} (er={er_eff:.2f}), F.Cu t={t_top*1000:.1f}um, h={h_top:.4f}mm -> w=0.25mm: Z0={z0_s:.1f} Ohm | Diff pairs: {len(board.diff_pair_results)}"),
+        ("2. Trace & Via Ampacity (IPC-2152 / 2221)", f"I_max = {cfg.formula_ipc_ampacity}",
+         f"k_outer=0.048, k_inner=0.024, dT={cfg.ampacity_delta_t_c:.1f}C -> 0.25mm F.Cu: I_max={i_s:.2f} A | Thermal vias: {thermal_via_count}"),
         ("3. Multi-Layer Copper Transient Heat Eq.", "T(t) = T_amb + ΔT_ss · (1 - exp(-t/τ))",
          f"Zones on {sorted(zone_layers)} | Vin={vin:.1f}V, Iload={iload:.1f}A, t={dur_str} (factor={tf:.2f}) | P≈{total_power_w:.2f}W -> Tmax≈{max_t:.1f}°C"),
-        ("4. Buck Feedback Divider", f"V_out = {cfg.formula_fb_vout}",
-         "Deterministic evaluation against target rail net voltage."),
+        ("4. Buck Feedback & DC Rail IR-Drop", f"V_out = {cfg.formula_fb_vout} | G·V = I",
+         f"Rail IR drops: {ir_summary}"),
     ]
 
 

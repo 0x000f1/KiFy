@@ -51,6 +51,10 @@ class KifyConfig:
     ampacity_delta_t_c: float = 10.0
     min_signal_ampacity_a: float = 0.30
     target_impedance_ohm: float = 50.0
+    diff_impedance_tol_pct: float = 15.0
+    max_ir_drop_pct: float = 3.0
+    via_max_temp_rise_c: float = 15.0
+    enforce_ipc_clearance: bool = True
     thermal_warn_c: float = 65.0
     thermal_fail_c: float = 85.0
 

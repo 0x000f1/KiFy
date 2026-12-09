@@ -24,12 +24,123 @@ class VerificationEngine:
         res.extend(self.check_i2c_pullups())
         res.extend(self.check_uart_connectors())
         res.extend(self.check_can_routing())
+        res.extend(self.check_differential_pairs())
         res.extend(self.check_trace_ampacity())
+        res.extend(self.check_via_ampacity())
+        res.extend(self.check_dc_ir_drop())
+        res.extend(self.check_copper_clearance())
         res.extend(self.check_thermal_hotspots())
         res.extend(self.check_component_junction_limits())
+        res.extend(self.check_measured_deviations())
         res.extend(self.check_schematic_netlist())
         res.extend(self.check_project_design_rules())
         return res
+
+    def check_differential_pairs(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        tol = self.cfg.diff_impedance_tol_pct
+        for dp in self.board.diff_pair_results:
+            err_pct = abs(dp.z_diff_ohm - dp.target_ohm) / max(1.0, dp.target_ohm) * 100.0
+            sev = "PASS" if err_pct <= tol else ("WARN" if err_pct <= tol * 1.6 else "FAIL")
+            out.append(CheckResult(
+                "BUS-DIFF-01",
+                sev,
+                f"{dp.pos_net} / {dp.neg_net}",
+                f"Differential impedance Zdiff ({dp.layer})",
+                f"{dp.z_diff_ohm:.1f} Ω",
+                f"{dp.target_ohm:.1f} Ω (±{tol:.0f}%)",
+                f"w={dp.width_mm:.2f} mm, edge gap s={dp.spacing_mm:.2f} mm (err={err_pct:.1f}%).",
+            ))
+        return out
+
+    def check_via_ampacity(self) -> List[CheckResult]:
+        if not self.board.vias:
+            return []
+        power_vias = [v for v in self.board.vias if v.sim_current_a > 0.05]
+        if not power_vias:
+            return []
+        worst = max(power_vias, key=lambda v: v.sim_current_a / max(0.05, v.max_current_a))
+        ratio = worst.sim_current_a / max(0.05, worst.max_current_a)
+        sev = "PASS" if ratio <= 1.0 else ("WARN" if ratio <= 1.35 else "FAIL")
+        return [CheckResult(
+            "PCB-VIA-01",
+            sev,
+            f"Via ({worst.net})",
+            f"Power via ampacity (drill={worst.drill_mm:.2f}mm)",
+            f"{worst.sim_current_a:.2f} A ({ratio*100:.0f}%)",
+            f"<= {worst.max_current_a:.2f} A",
+            f"Checked {len(power_vias)} power vias at ({worst.x:.1f}, {worst.y:.1f}) mm.",
+        )]
+
+    def check_dc_ir_drop(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        for net, drop_v in sorted(self.board.rail_ir_drop_v.items()):
+            v_nom = self.board.rail_voltages.get(net, 0.0)
+            if v_nom <= 0.0:
+                continue
+            drop_pct = (drop_v / v_nom) * 100.0
+            sev = "PASS" if drop_pct <= self.cfg.max_ir_drop_pct else ("WARN" if drop_pct <= self.cfg.max_ir_drop_pct * 2.0 else "FAIL")
+            out.append(CheckResult(
+                "PWR-IR-01",
+                sev,
+                net,
+                f"DC rail IR-drop ({v_nom:.1f}V nominal)",
+                f"{drop_v * 1000.0:.1f} mV ({drop_pct:.2f}%)",
+                f"<= {self.cfg.max_ir_drop_pct:.1f}% ({v_nom * self.cfg.max_ir_drop_pct * 10.0:.0f} mV)",
+                "Branched copper resistance nodal drop to farthest load.",
+            ))
+        return out
+
+    def check_copper_clearance(self) -> List[CheckResult]:
+        if not self.board.clearance_violations:
+            return []
+        out: List[CheckResult] = []
+        for viol in self.board.clearance_violations[:10]:
+            sev = "FAIL" if viol.voltage_diff_v >= 20.0 or viol.measured_mm < viol.required_mm * 0.7 else "WARN"
+            out.append(CheckResult(
+                "SAF-CLR-01",
+                sev,
+                f"{viol.net_a} / {viol.net_b}",
+                f"Copper clearance on {viol.layer} (ΔV={viol.voltage_diff_v:.1f}V)",
+                f"{viol.measured_mm:.3f} mm",
+                f">= {viol.required_mm:.3f} mm",
+                f"{viol.details} near ({viol.xy[0]:.1f}, {viol.xy[1]:.1f}) mm.",
+            ))
+        return out
+
+    def check_measured_deviations(self) -> List[CheckResult]:
+        out: List[CheckResult] = []
+        thermal = self.board.thermal
+        for ref, comp in sorted(self.board.components.items()):
+            if comp.measured_temp_c is not None and thermal and ref in thermal.comp_temps:
+                sim_t = thermal.comp_temps[ref]
+                diff_t = abs(comp.measured_temp_c - sim_t)
+                sev = "PASS" if diff_t <= 8.0 else ("WARN" if diff_t <= 15.0 else "FAIL")
+                out.append(CheckResult(
+                    "MEAS-01",
+                    sev,
+                    ref,
+                    f"Measured vs. simulated temperature ({comp.value})",
+                    f"Lab {comp.measured_temp_c:.1f} °C (Δ={diff_t:.1f}°C)",
+                    f"Sim {sim_t:.1f} °C (±8°C)",
+                    "Imported lab thermal measurement comparison.",
+                ))
+            if comp.measured_voltage_v is not None:
+                nets = [p.net for p in comp.pins if p.net in self.board.rail_voltages]
+                if nets:
+                    expected_v = max(self.board.rail_voltages[n] for n in nets)
+                    err_pct = abs(comp.measured_voltage_v - expected_v) / max(0.1, expected_v) * 100.0
+                    sev = "PASS" if err_pct <= 5.0 else ("WARN" if err_pct <= 10.0 else "FAIL")
+                    out.append(CheckResult(
+                        "MEAS-02",
+                        sev,
+                        ref,
+                        f"Measured vs. nominal rail voltage ({comp.value})",
+                        f"Lab {comp.measured_voltage_v:.2f} V ({err_pct:.1f}%)",
+                        f"{expected_v:.2f} V (±5%)",
+                        f"Measured against rail {', '.join(nets)}.",
+                    ))
+        return out
 
     def check_project_design_rules(self) -> List[CheckResult]:
         rules = self.board.project_design_rules
